@@ -72,7 +72,11 @@ def context_monitor_node(state: TacoGraphState) -> dict[str, Any]:
             count_source = "heuristic"
     token_limit = int(state.get("context_token_limit", 400_000))
     reserve_tokens = max(0, int(state.get("context_reserve_tokens", min(16_384, token_limit // 5))))
-    compression_threshold = max(1, token_limit - reserve_tokens)
+    compression_ratio = float(state.get("context_compression_ratio", 0.65))
+    ratio_threshold = int(token_limit * compression_ratio)
+    # Compress while the prompt is still within a comfortable operating range.
+    # The reserve cap remains authoritative when callers reserve more than 35%.
+    compression_threshold = max(1, min(ratio_threshold, token_limit - reserve_tokens))
     return {
         "context_token_count": token_count,
         "context_token_count_source": count_source,

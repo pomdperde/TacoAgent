@@ -26,6 +26,43 @@ class BrokenCountingModel:
 
 
 class ContextMonitorTests(unittest.TestCase):
+    def test_default_compression_threshold_is_sixty_five_percent(self) -> None:
+        model = CountingModel(259_999)
+        with tempfile.TemporaryDirectory() as directory, patch(
+            "tacoagent.graph.context_monitor_node.create_model", return_value=model
+        ):
+            below = context_monitor_node({
+                "runtime": RuntimeState(directory),
+                "messages": [],
+                "context_token_limit": 400_000,
+            })
+            model.count = 260_001
+            above = context_monitor_node({
+                "runtime": RuntimeState(directory),
+                "messages": [],
+                "context_token_limit": 400_000,
+            })
+
+        self.assertEqual(below["context_compression_threshold"], 260_000)
+        self.assertFalse(below["context_should_compress"])
+        self.assertTrue(above["context_should_compress"])
+
+    def test_reserve_cap_can_lower_ratio_threshold(self) -> None:
+        model = CountingModel(55)
+        with tempfile.TemporaryDirectory() as directory, patch(
+            "tacoagent.graph.context_monitor_node.create_model", return_value=model
+        ):
+            result = context_monitor_node({
+                "runtime": RuntimeState(directory),
+                "messages": [],
+                "context_token_limit": 100,
+                "context_reserve_tokens": 50,
+                "context_compression_ratio": 0.65,
+            })
+
+        self.assertEqual(result["context_compression_threshold"], 50)
+        self.assertTrue(result["context_should_compress"])
+
     def test_uses_latest_provider_usage_as_incremental_anchor(self) -> None:
         anchor = AIMessage(
             content="answer",

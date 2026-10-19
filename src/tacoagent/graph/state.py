@@ -97,6 +97,7 @@ class TacoGraphState(TypedDict, total=False):
     context_token_count_source: str
     context_token_limit: int
     context_reserve_tokens: int
+    context_compression_ratio: float
     context_keep_recent_tokens: int
     context_compression_threshold: int
     context_should_compress: bool

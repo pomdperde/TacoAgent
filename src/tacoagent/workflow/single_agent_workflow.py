@@ -177,6 +177,7 @@ def stream_workflow_events(
     total_time_budget_seconds: int = 600,
     context_token_limit: int = 400_000,
     context_reserve_tokens: int = 16_384,
+    context_compression_ratio: float = 0.65,
     context_keep_recent_tokens: int = 20_000,
     memory_profile_mode: str = "node-trimmed",
     verification_docker_image: str = "",
@@ -192,6 +193,8 @@ def stream_workflow_events(
         raise ValueError("context_token_limit must be greater than zero")
     if not 0 <= context_reserve_tokens < context_token_limit:
         raise ValueError("context_reserve_tokens must be between zero and context_token_limit")
+    if not 0 < context_compression_ratio < 1:
+        raise ValueError("context_compression_ratio must be between zero and one")
     if context_keep_recent_tokens < 0:
         raise ValueError("context_keep_recent_tokens must not be negative")
     if memory_profile_mode not in {"node-trimmed", "legacy-uniform"}:
@@ -230,6 +233,7 @@ def stream_workflow_events(
         "require_production_patch": require_production_patch,
         "context_token_limit": context_token_limit,
         "context_reserve_tokens": context_reserve_tokens,
+        "context_compression_ratio": context_compression_ratio,
         "context_keep_recent_tokens": context_keep_recent_tokens,
         "memory_profile_mode": memory_profile_mode,
         "verification_docker_image": verification_docker_image,
