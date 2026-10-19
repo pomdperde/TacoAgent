@@ -8,6 +8,7 @@ from rich.panel import Panel
 from rich.pretty import Pretty
 
 from tacoagent import __version__
+from tacoagent.core.user_channel import UserChannel
 from tacoagent.workflow import stream_session_events
 
 
@@ -34,14 +35,20 @@ def _run_and_render(
     workflow_mode: WorkflowMode = WorkflowMode.SINGLE_AGENT,
     user_id: str | None = None,
     session_id: str | None = None,
+    user_channel: UserChannel | None = None,
 ) -> None:
     try:
+        extra: dict = {}
+        if user_id is not None or session_id is not None:
+            extra.update({"user_id": user_id, "session_id": session_id})
+        if user_channel is not None:
+            extra["user_channel"] = user_channel
         events = stream_session_events(
             task,
             session_workspace=workspace,
             workflow_mode=workflow_mode.value,
             max_attempts=max_attempts,
-            **({"user_id": user_id, "session_id": session_id} if user_id is not None or session_id is not None else {}),
+            **extra,
         )
         for event in events:
             event_type = event["type"]
@@ -49,6 +56,11 @@ def _run_and_render(
                 console.print(
                     f"[dim]— session {event.get('session_id', '?')} · "
                     f"turn {event.get('turn', '?')} —[/]"
+                )
+            elif event_type == "user_steer":
+                console.print(
+                    f"\n[bold green]User steer injected[/] ({event.get('node', '?')}): "
+                    f"{event.get('content', '')}"
                 )
             elif event_type == "node_start":
                 console.print(f"\n[bold magenta]▶ {event.get('node', 'node')}[/]")
@@ -125,7 +137,10 @@ def run(
     ] = WorkflowMode.SINGLE_AGENT,
 ) -> None:
     """Run a task in multi-agent or single-agent mode."""
-    _run_and_render(task, workspace, max_attempts, workflow_mode, user, session)
+    channel = UserChannel()
+    channel.start_stdin_reader()
+    _run_and_render(task, workspace, max_attempts, workflow_mode, user, session,
+                    user_channel=channel)
 
 
 @app.command()
@@ -151,19 +166,28 @@ def chat(
 ) -> None:
     """Start a multi-turn terminal session; /help for commands, /exit to leave."""
     mode = workflow_mode
+    channel = UserChannel()
+    channel.start_stdin_reader()
     console.print(f"[bold yellow]🌮 TacoAgent[/] session terminal — [dim]{workspace.resolve()}[/]")
-    console.print("[dim]Type a task in natural language. /help for commands, /exit to quit.[/]")
+    console.print(
+        "[dim]Type a task in natural language. While the agent runs, type a new\n"
+        "requirement and press Enter to steer it at the next step boundary.\n"
+        "/help for commands, /exit to quit.[/]"
+    )
     while True:
-        try:
-            task = console.input("[bold cyan]You> [/]").strip()
-        except EOFError:
+        console.print("[bold cyan]You> [/]", end="")
+        task: str | None = None
+        while task is None:
+            if channel.closed:
+                break
+            try:
+                task = channel.get(timeout=0.1)
+            except KeyboardInterrupt:
+                console.print("  [dim](^C — type /exit to quit)[/]")
+                console.print("[bold cyan]You> [/]", end="")
+        if task is None:
             console.print()
             break
-        except KeyboardInterrupt:
-            console.print("  [dim](^C — type /exit to quit)[/]")
-            continue
-        if not task:
-            continue
         folded = task.casefold()
         if folded in {"/exit", "/quit", "exit", "quit"}:
             break
@@ -189,7 +213,8 @@ def chat(
                 console.print(f"[green]New session:[/] {session_id}\n[dim]{path}[/]")
             continue
         try:
-            _run_and_render(task, workspace, max_attempts, mode, user, session)
+            _run_and_render(task, workspace, max_attempts, mode, user, session,
+                            user_channel=channel)
         except KeyboardInterrupt:
             console.print("\n[yellow]Turn interrupted — session state saved.[/]")
 
@@ -201,7 +226,8 @@ def _chat_help() -> None:
         "  /mode <mode>     Switch agent mode: single-agent | multi-agent\n"
         "  /new             Create and switch to a new isolated session (needs --user)\n"
         "  /exit            Leave the terminal (Ctrl+D also works; Ctrl+C cancels the current turn)\n"
-        "Anything else is sent to the agent as a task."
+        "Anything else is sent to the agent as a task. Text typed while the agent runs\n"
+        "is injected as a steering requirement at the next step boundary."
     )
 
 

@@ -105,6 +105,11 @@ def _observed_node(
     return observed
 
 
+def actor_route(state: TacoGraphState) -> str:
+    """After a mid-run user steer, re-plan instead of verifying stale work."""
+    return "replan" if state.get("plan_superseded") else "verify"
+
+
 def build_workflow() -> CompiledStateGraph:
     """Build TacoAgent's default single-agent graph workflow."""
     graph = StateGraph(TacoGraphState)
@@ -147,7 +152,11 @@ def build_workflow() -> CompiledStateGraph:
         context_compressor_route,
         {"actor": "actor", "verifier": "verifier", "final": "final"},
     )
-    graph.add_edge("actor", "verifier")
+    graph.add_conditional_edges(
+        "actor",
+        actor_route,
+        {"replan": "single_agent_planner", "verify": "verifier"},
+    )
     graph.add_conditional_edges(
         "verifier",
         verifier_route,
@@ -182,6 +191,7 @@ def stream_workflow_events(
     memory_profile_mode: str = "node-trimmed",
     verification_docker_image: str = "",
     checkpoint_mode: str = "light",
+    user_channel: Any = None,
 ) -> Iterator[dict[str, Any]]:
     """Run the compiled graph and expose stable events for CLI consumers."""
     task = task.strip()
@@ -237,6 +247,7 @@ def stream_workflow_events(
         "context_keep_recent_tokens": context_keep_recent_tokens,
         "memory_profile_mode": memory_profile_mode,
         "verification_docker_image": verification_docker_image,
+        "user_channel": user_channel,
     }
     checkpoint_state: dict[str, Any] = dict(inputs)
     for part in build_workflow().stream(

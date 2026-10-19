@@ -143,6 +143,7 @@ def stream_session_events(
     max_attempts: int = 3,
     user_id: str | None = None,
     session_id: str | None = None,
+    user_channel: Any = None,
 ) -> Iterator[dict[str, Any]]:
     """Dispatch a persistent turn to any of TacoAgent's workflow modes."""
     if (user_id is None) != (session_id is None):
@@ -155,7 +156,7 @@ def stream_session_events(
         from tacoagent.workflow.multi_agent_workflow import stream_multi_agent_workflow_events
 
         selected = stream_multi_agent_workflow_events
-        kwargs = {"max_attempts": max_attempts}
+        kwargs = {"max_attempts": max_attempts, "user_channel": user_channel}
     elif mode == "react":
         from tacoagent.workflow.react_workflow import stream_react_workflow_events
 
@@ -165,7 +166,7 @@ def stream_session_events(
         from tacoagent.workflow.single_agent_workflow import stream_workflow_events
 
         selected = stream_workflow_events
-        kwargs = {"max_attempts": max_attempts}
+        kwargs = {"max_attempts": max_attempts, "user_channel": user_channel}
     else:
         raise ValueError(f"Unknown workflow mode: {workflow_mode}")
     return run_session_event_stream(

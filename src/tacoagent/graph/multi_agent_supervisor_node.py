@@ -83,6 +83,8 @@ def _call_code_agent_tool(
 
 def multi_agent_supervisor_node(state: TacoGraphState) -> dict[str, Any]:
     """Supervise planning, research, and implementation through tool handoffs."""
+    from tacoagent.graph.actor_node import _take_steer
+
     writer = stream_writer()
     todo_tool, planner_input = prepare_planner(
         state,
@@ -132,6 +134,15 @@ def multi_agent_supervisor_node(state: TacoGraphState) -> dict[str, Any]:
     summary = ""
 
     for _ in range(10):
+        steer = _take_steer(state)
+        if steer:
+            writer({"type": "user_steer", "node": "multi_agent_supervisor", "content": steer})
+            note = HumanMessage(content=(
+                "[User steer — new requirement, adjust the plan accordingly]\n"
+                f"{steer}"
+            ))
+            messages.append(note)
+            output_messages.append(note)
         response = agent.invoke(messages)
         messages.append(response)
         output_messages.append(response)

@@ -126,3 +126,5 @@ class TacoGraphState(TypedDict, total=False):
     actor_convergence_limit: int
     actor_no_progress_turn_limit: int
     verification_feedback: dict[str, Any]
+    user_channel: Any
+    plan_superseded: bool

@@ -80,6 +80,7 @@ def stream_multi_agent_workflow_events(
     session_turn: int = 0,
     force_workflow: bool = False,
     disable_web_search: bool = False,
+    user_channel: Any = None,
 ) -> Iterator[dict[str, Any]]:
     task = task.strip()
     if not task:
@@ -103,6 +104,7 @@ def stream_multi_agent_workflow_events(
         "force_workflow": force_workflow,
         "disable_web_search": disable_web_search,
         "actor_convergence_limit": 4,
+        "user_channel": user_channel,
     }
     checkpoint_state: dict[str, Any] = dict(inputs)
     for part in build_multi_agent_workflow().stream(

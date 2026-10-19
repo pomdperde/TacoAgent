@@ -97,6 +97,17 @@ class TacoCliTests(unittest.TestCase):
         self.assertEqual(result.exit_code, 0)
         self.assertIn("Turn interrupted", result.stdout)
 
+    def test_run_renders_user_steer_event(self) -> None:
+        events = iter([
+            {"type": "user_steer", "node": "actor", "content": "改用 SQLite"},
+            {"type": "final_answer", "content": "done"},
+        ])
+        with patch.object(cli_module, "stream_session_events", return_value=events):
+            result = CliRunner().invoke(app, ["run", "task"])
+        self.assertEqual(result.exit_code, 0)
+        self.assertIn("User steer injected", result.stdout)
+        self.assertIn("改用 SQLite", result.stdout)
+
     def test_run_renders_graph_workflow_events(self) -> None:
         events = iter(
             [

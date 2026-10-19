@@ -69,4 +69,5 @@ def plan_state_update(result: object, *, next_node: str) -> dict[str, Any]:
         "acceptance_criteria": list(plan.get("acceptance_criteria", [])),
         "verification_commands": list(plan.get("verification_commands", [])),
         "context_next_node": next_node,
+        "plan_superseded": False,
     }

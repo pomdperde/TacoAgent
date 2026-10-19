@@ -288,6 +288,20 @@ def _compact_reprompt_messages(
     ]
 
 
+def _take_steer(state: TacoGraphState) -> str | None:
+    channel = state.get("user_channel")
+    if channel is None:
+        return None
+    try:
+        text = channel.try_get()
+    except Exception:
+        return None
+    text = (text or "").strip()
+    if text.startswith("/"):
+        return None
+    return text or None
+
+
 def actor_node(state: TacoGraphState) -> dict[str, Any]:
     writer = stream_writer()
     memory = build_layered_memory(state, node="actor")
@@ -336,6 +350,8 @@ def actor_node(state: TacoGraphState) -> dict[str, Any]:
     progress_extensions = 0
     seen_progress: set[str] = set()
     phase_usage: dict[str, dict[str, int]] = {}
+    steer_notes: list[str] = []
+    plan_superseded = False
     writer({"type": "actor_loop_start", "node": "actor", "soft_time_budget_seconds": round(soft_budget, 3),
             "instance_remaining_seconds": round(maximum_window, 3),
             "phase_time_budgets": time_budgets, "phase_token_budgets": token_budgets,
@@ -370,6 +386,21 @@ def actor_node(state: TacoGraphState) -> dict[str, Any]:
                     **inspect_workspace_patch(state["runtime"].workspace)})
             deferred_edit = None
         for turn_index in range(PHASE_TURN_LIMITS[phase]):
+            steer = _take_steer(state)
+            if steer:
+                writer({"type": "user_steer", "node": "actor", "phase": phase,
+                        "content": steer})
+                note = HumanMessage(content=(
+                    "[User steer — new requirement, supersedes the current plan]\n"
+                    f"{steer}"
+                ))
+                messages.append(note)
+                emitted.append(note)
+                steer_notes.append(steer)
+                plan_superseded = True
+                phase_reason = "user_steer"
+                exit_reason = "user_steer"
+                break
             if deferred_applied:
                 phase_reason = "deferred_edit_succeeded"
                 break
@@ -614,6 +645,8 @@ def actor_node(state: TacoGraphState) -> dict[str, Any]:
         ) or phase_index + 1 >= len(active_phases) else active_phases[phase_index + 1]
         writer({"type": "actor_phase_end", "node": "actor", "phase": phase, "reason": phase_reason,
                 "next_phase": next_phase, **phase_usage[phase]})
+        if plan_superseded:
+            break
         if terminal_requested:
             exit_reason = "natural_completion"
             break
@@ -632,6 +665,13 @@ def actor_node(state: TacoGraphState) -> dict[str, Any]:
     patch_status = inspect_workspace_patch(state["runtime"].workspace)
     writer({"type": "actor_loop_end", "node": "actor", "phase": "end", "reason": exit_reason,
             "phase_usage": phase_usage, "patch_status": patch_status})
-    return {"messages": emitted, "todos": todos, "last_actor_summary": summary,
+    update: dict[str, Any] = {"messages": emitted, "todos": todos, "last_actor_summary": summary,
             "patch_status": patch_status, "actor_phase_usage": phase_usage,
-            "actor_verification_results": actor_verification_results}
+            "actor_verification_results": actor_verification_results,
+            "plan_superseded": plan_superseded}
+    if plan_superseded and steer_notes:
+        update["task"] = (
+            str(state.get("task", "")).rstrip()
+            + "\n\n[用户补充需求]\n" + "\n".join(steer_notes)
+        )
+    return update
