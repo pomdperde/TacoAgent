@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import sqlite3
@@ -539,6 +540,297 @@ def load_task_summaries(
         if recalled:
             return recalled
     return audit[-limit:]
+
+
+# Memory pruning -------------------------------------------------------------
+
+MIN_RETAINED_MEMORIES = 6
+
+
+def _parse_created_at(value: object) -> datetime | None:
+    try:
+        parsed = datetime.fromisoformat(str(value))
+    except (TypeError, ValueError):
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+def _select_prune_ids(
+    records: list[dict[str, Any]],
+    *,
+    keep_latest: int | None,
+    before: str | None,
+    memory_ids: Iterable[str] | None,
+    min_value: float | None,
+    workspace: str | Path,
+) -> tuple[set[str], set[str]]:
+    """Return (ids_to_delete, ids_requested_but_missing)."""
+    existing = {str(record.get("memory_id", "")) for record in records if record.get("memory_id")}
+    explicit = [str(item).strip() for item in (memory_ids or []) if str(item).strip()]
+    if explicit:
+        requested = set(explicit)
+        return requested & existing, requested - existing
+
+    protected = existing & {
+        str(record.get("memory_id", "")) for record in records[-MIN_RETAINED_MEMORIES:]
+    }
+    delete: set[str] = set()
+    if before is not None:
+        cutoff = _parse_created_at(before)
+        if cutoff is None:
+            raise ValueError(f"before must be an ISO date/datetime, got: {before!r}")
+        for record in records:
+            memory_id = str(record.get("memory_id", ""))
+            if not memory_id or memory_id in protected:
+                continue
+            created = _parse_created_at(record.get("created_at", ""))
+            if created is not None and created < cutoff:
+                delete.add(memory_id)
+    if keep_latest is not None:
+        keep = max(int(keep_latest), MIN_RETAINED_MEMORIES)
+        for record in records[:-keep] if keep < len(records) else []:
+            memory_id = str(record.get("memory_id", ""))
+            if memory_id:
+                delete.add(memory_id)
+    if min_value is not None:
+        for item in score_task_memories(workspace):
+            memory_id = str(item.get("memory_id", ""))
+            if memory_id and memory_id not in protected and item["score"] < min_value:
+                delete.add(memory_id)
+    return delete & existing, set()
+
+
+# Memory value scoring ---------------------------------------------------------
+
+MEMORY_SCORE_WEIGHTS: dict[str, float] = {
+    "outcome": 0.25,
+    "file_relevance": 0.25,
+    "richness": 0.15,
+    "recency": 0.15,
+    "uniqueness": 0.20,
+    # Reserved dimension: currently weight 0 because recall tracking is not
+    # instrumented yet. Passing recall_counts to score_task_memories activates
+    # it at 0.20 and rescales the other weights proportionally.
+    "recall": 0.0,
+}
+_RECALL_WEIGHT_ACTIVE = 0.20
+
+
+def _score_outcome(record: dict[str, Any]) -> float:
+    if record.get("passed") is True:
+        return 1.0
+    if record.get("status") == "failed" or record.get("passed") is False:
+        return 0.7 if record.get("last_error") else 0.3
+    return 0.5
+
+
+def _score_file_relevance(record: dict[str, Any], workspace_root: Path) -> float:
+    files = [str(item) for item in record.get("important_files") or [] if str(item).strip()]
+    if not files:
+        return 0.5  # no file signal — neutral instead of penalizing chat-style tasks
+    existing = 0
+    for rel in files:
+        try:
+            if (workspace_root / rel).exists():
+                existing += 1
+        except OSError:
+            continue
+    return existing / len(files)
+
+
+def _score_richness(record: dict[str, Any]) -> float:
+    events = int(record.get("event_count", 0) or 0)
+    tools = len(record.get("tools_used") or [])
+    files = len(record.get("important_files") or [])
+    raw = events + 3 * tools + 3 * files
+    return min(1.0, math.log1p(raw) / math.log1p(60))
+
+
+def _score_recency(record: dict[str, Any], now: datetime) -> float:
+    created = _parse_created_at(record.get("created_at", ""))
+    if created is None:
+        return 0.5
+    age_days = max(0.0, (now - created).total_seconds() / 86400)
+    return 0.5 ** (age_days / 21.0)  # half-life: three weeks
+
+
+def _score_recall(count: int) -> float:
+    return min(1.0, math.log1p(max(0, count)) / math.log1p(10))
+
+
+def _normalized_task_key(record: dict[str, Any]) -> str:
+    return re.sub(r"\s+", " ", str(record.get("task", "")).casefold()).strip()[:200]
+
+
+def _uniqueness_scores(records: list[dict[str, Any]]) -> dict[str, float]:
+    """Near-duplicate tasks share one valuable record; the rest are penalized."""
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for record in records:
+        groups.setdefault(_normalized_task_key(record), []).append(record)
+    scores: dict[str, float] = {}
+    for group in groups.values():
+        if len(group) == 1:
+            scores[str(group[0].get("memory_id", ""))] = 1.0
+            continue
+        ranked = sorted(
+            group,
+            key=lambda item: _score_outcome(item) + _score_richness(item),
+            reverse=True,
+        )
+        for index, record in enumerate(ranked):
+            scores[str(record.get("memory_id", ""))] = 1.0 if index == 0 else 0.3
+    return scores
+
+
+def score_task_memories(
+    workspace: str | Path,
+    *,
+    recall_counts: dict[str, int] | None = None,
+    now: datetime | None = None,
+) -> list[dict[str, Any]]:
+    """Score every stored task memory for long-term value; lowest score first.
+
+    ``recall_counts`` is the reserved hook for future recall-hit tracking: once
+    instrumented, pass {memory_id: hit_count} to activate the recall dimension.
+    """
+    records = _audit_records(workspace)
+    if not records:
+        return []
+    workspace_root = Path(workspace).expanduser().resolve()
+    now = now or datetime.now(timezone.utc)
+    weights = dict(MEMORY_SCORE_WEIGHTS)
+    if recall_counts is not None:
+        scale = (1.0 - _RECALL_WEIGHT_ACTIVE) / (1.0 - weights["recall"])
+        weights = {key: value * scale for key, value in weights.items()}
+        weights["recall"] = _RECALL_WEIGHT_ACTIVE
+    uniqueness = _uniqueness_scores(records)
+    scored: list[dict[str, Any]] = []
+    for record in records:
+        memory_id = str(record.get("memory_id", ""))
+        dimensions = {
+            "outcome": _score_outcome(record),
+            "file_relevance": _score_file_relevance(record, workspace_root),
+            "richness": _score_richness(record),
+            "recency": _score_recency(record, now),
+            "uniqueness": uniqueness.get(memory_id, 1.0),
+            "recall": _score_recall(int((recall_counts or {}).get(memory_id, 0))),
+        }
+        score = sum(weights[key] * dimensions[key] for key in weights)
+        scored.append(
+            {
+                "memory_id": memory_id,
+                "task": str(record.get("task", "")),
+                "created_at": str(record.get("created_at", "")),
+                "score": round(score, 4),
+                "grade": "high" if score >= 0.6 else ("medium" if score >= 0.35 else "low"),
+                "dimensions": {key: round(value, 4) for key, value in dimensions.items()},
+            }
+        )
+    scored.sort(key=lambda item: item["score"])
+    return scored
+
+
+def _delete_mem0_entries(workspace: str | Path, records: list[dict[str, Any]]) -> dict[str, Any]:
+    """Best-effort removal of vector-index entries; local stores stay authoritative."""
+    try:
+        memory = _create_mem0(workspace)
+    except Exception as exc:
+        return {"removed": 0, "errors": [f"mem0 unavailable: {type(exc).__name__}: {exc}"]}
+    removed = 0
+    errors: list[str] = []
+    for record in records:
+        memory_id = str(record.get("memory_id", ""))
+        if not memory_id:
+            continue
+        try:
+            try:
+                entries = memory.get_all(
+                    filters={"user_id": _scope(record, workspace), "run_id": memory_id}
+                )
+            except TypeError:
+                entries = memory.get_all(user_id=_scope(record, workspace), run_id=memory_id)
+            items = entries.get("results", []) if isinstance(entries, dict) else entries
+            for item in items or []:
+                vector_id = item.get("id") if isinstance(item, dict) else None
+                if vector_id:
+                    memory.delete(memory_id=vector_id)
+                    removed += 1
+        except Exception as exc:
+            errors.append(f"{memory_id}: {type(exc).__name__}: {exc}")
+    return {"removed": removed, "errors": errors}
+
+
+def prune_task_memories(
+    workspace: str | Path,
+    *,
+    keep_latest: int | None = None,
+    before: str | None = None,
+    memory_ids: Iterable[str] | None = None,
+    min_value: float | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Delete task memories from all three stores (JSONL, SQLite, mem0) consistently.
+
+    Selectors: explicit ``memory_ids`` (bypasses retention protection), ``before``
+    (ISO cutoff on created_at), ``keep_latest`` (drop everything older than the
+    newest N), and/or ``min_value`` (drop memories scoring below this threshold).
+    Time-, count-, and value-based pruning never touches the newest
+    ``MIN_RETAINED_MEMORIES`` records so the prompt assembly window stays intact.
+    """
+    if memory_ids is None and before is None and keep_latest is None and min_value is None:
+        return {"ok": False, "error": "Provide at least one selector: memory_ids, before, keep_latest, or min_value"}
+    root = _memory_root(workspace)
+    jsonl_path = root / TASK_MEMORY_FILE
+    records = _audit_records(workspace)
+    delete_ids, missing = _select_prune_ids(
+        records, keep_latest=keep_latest, before=before, memory_ids=memory_ids,
+        min_value=min_value, workspace=workspace,
+    )
+    doomed = [record for record in records if str(record.get("memory_id", "")) in delete_ids]
+    report: dict[str, Any] = {
+        "ok": True,
+        "dry_run": dry_run,
+        "deleted_ids": sorted(delete_ids),
+        "missing_ids": sorted(missing),
+        "kept": len(records) - len(doomed),
+        "removed": {"jsonl": 0, "sqlite": 0, "mem0": 0},
+        "errors": [],
+    }
+    if dry_run or not doomed:
+        return report
+
+    kept_records = [record for record in records if str(record.get("memory_id", "")) not in delete_ids]
+    tmp_path = jsonl_path.with_suffix(".jsonl.tmp")
+    with tmp_path.open("w", encoding="utf-8") as handle:
+        for record in kept_records:
+            handle.write(json.dumps(record, ensure_ascii=False, default=str) + "\n")
+    os.replace(tmp_path, jsonl_path)
+    report["removed"]["jsonl"] = len(doomed)
+
+    latest_path = root / LATEST_TASK_SUMMARY_FILE
+    if kept_records:
+        latest_path.write_text(_markdown(kept_records[-1]), encoding="utf-8")
+    elif latest_path.is_file():
+        latest_path.unlink()
+
+    if _external_memory_path(workspace).is_file():
+        try:
+            with closing(_external_memory_connection(workspace)) as connection:
+                cursor = connection.executemany(
+                    "DELETE FROM memories WHERE memory_id = ?",
+                    [(memory_id,) for memory_id in sorted(delete_ids)],
+                )
+                connection.commit()
+            report["removed"]["sqlite"] = cursor.rowcount if cursor.rowcount >= 0 else len(delete_ids)
+        except (OSError, sqlite3.Error) as exc:
+            report["errors"].append(f"sqlite: {type(exc).__name__}: {exc}")
+
+    mem0_result = _delete_mem0_entries(workspace, doomed)
+    report["removed"]["mem0"] = mem0_result["removed"]
+    report["errors"].extend(mem0_result["errors"])
+    return report
 
 
 # Layered graph memory -------------------------------------------------------
