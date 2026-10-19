@@ -1,6 +1,11 @@
 """Local multi-user session workspaces and crash-released process leases.
 
 Identity must be supplied by a trusted caller; this is not an OS sandbox.
+
+Every session carries a baseline manifest (path → sha256 of the file at
+creation time) so that change-footprint overlap detection can distinguish
+"two sessions changed the same file differently" (hard conflict) from
+"two sessions changed the same file identically" (redundant work).
 """
 from __future__ import annotations
 
@@ -12,6 +17,38 @@ import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 from uuid import UUID, uuid4
+
+
+def _file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1 << 16), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _capture_baseline(root: Path, *, ignore: set[str] | None = None) -> dict[str, str]:
+    """Walk ``root`` and record ``relative_path -> sha256`` for every regular file.
+
+    The manifest is pure content identity; it makes no claim about the user's
+    intent, so downstream comparators can split "same content" from
+    "different content on the same path".
+    """
+    ignore = ignore or set()
+    manifest: dict[str, str] = {}
+    for path in sorted(root.rglob("*")):
+        if path.is_symlink() or getattr(path, "is_junction", lambda: False)():
+            continue
+        if not path.is_file():
+            continue
+        rel = path.relative_to(root)
+        if any(part in ignore for part in rel.parts):
+            continue
+        try:
+            manifest[rel.as_posix()] = _file_sha256(path)
+        except OSError:
+            continue
+    return manifest
 
 
 class SessionBusyError(RuntimeError):
@@ -103,6 +140,23 @@ class SessionSpace:
 
                 workspace = staging / "workspace"
                 shutil.copytree(self.project, workspace, ignore=ignore)
+                # Capture a pre-edit baseline so change_footprint can later
+                # tell "changed the same file" apart from "changed it the
+                # same way". Ignore the session-local .tacoagent/ dirs that
+                # copytree brought along; they were copied from the source
+                # project but the session's own metadata lives under
+                # staging/ (later session_id/).
+                baseline_ignore = {
+                    ".git", ".tacoagent", ".venv", "venv", "node_modules",
+                    "__pycache__",
+                }
+                manifest = _capture_baseline(workspace, ignore=baseline_ignore)
+                baseline_path = workspace / ".tacoagent" / "baseline.json"
+                baseline_path.parent.mkdir(parents=True, exist_ok=True)
+                baseline_path.write_text(
+                    json.dumps(manifest, ensure_ascii=False, sort_keys=True),
+                    encoding="utf-8",
+                )
                 session = _new_session()
                 session.update(session_id=session_id, owner_id=self.user_id)
                 save_session(workspace, session)
