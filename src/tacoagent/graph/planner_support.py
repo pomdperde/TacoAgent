@@ -7,7 +7,7 @@ from langchain_core.tools import StructuredTool
 
 from tacoagent.graph.node_utils import build_todo_write_tool, invoke_tool, stream_writer
 from tacoagent.graph.state import TacoGraphState
-from tacoagent.memory import build_layered_memory, memory_event
+from tacoagent.memory import MemoryService
 
 
 def prepare_planner(
@@ -17,8 +17,7 @@ def prepare_planner(
     include_specialist_context: bool = False,
 ) -> tuple[StructuredTool, dict[str, Any]]:
     """Build the memory snapshot, Todo tool, and shared planner input."""
-    memory = build_layered_memory(state, node=node)
-    stream_writer()(memory_event(memory, node=node))
+    memory = MemoryService.from_state(state).emit(stream_writer(), node=node)
     prompt_memory = deepcopy(memory)
     prompt_memory.get("working_memory", {})["task"] = "(see top-level task)"
     planner_input: dict[str, Any] = {

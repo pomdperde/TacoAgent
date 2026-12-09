@@ -172,6 +172,23 @@ def _atomic_write(path: Path, content: str) -> None:
             temporary.unlink(missing_ok=True)
 
 
+def reset_session(workspace: str | Path) -> dict[str, Any]:
+    """Archive the current session file and start a fresh conversation."""
+    root = _session_root(workspace)
+    path = root / SESSION_FILE
+    if path.is_file():
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        archived = root / f"session-{stamp}.json"
+        counter = 1
+        while archived.exists():
+            archived = root / f"session-{stamp}-{counter}.json"
+            counter += 1
+        path.replace(archived)
+    session = _new_session()
+    save_session(workspace, session)
+    return session
+
+
 def _recent_workspace_files(workspace: Path) -> list[str]:
     candidates: list[tuple[float, str]] = []
     for path in workspace.rglob("*"):

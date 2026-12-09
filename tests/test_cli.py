@@ -97,6 +97,46 @@ class TacoCliTests(unittest.TestCase):
         self.assertEqual(result.exit_code, 0)
         self.assertIn("Turn interrupted", result.stdout)
 
+    def test_run_defaults_to_multi_agent_collaboration(self) -> None:
+        events = iter([{"type": "final_answer", "content": "done"}])
+        with patch.object(cli_module, "stream_session_events", return_value=events) as stream:
+            result = CliRunner().invoke(app, ["run", "task"])
+        self.assertEqual(result.exit_code, 0)
+        self.assertEqual(stream.call_args.kwargs["workflow_mode"], "multi-agent")
+
+    def test_run_renders_agent_handoff(self) -> None:
+        events = iter(
+            [
+                {
+                    "type": "handoff",
+                    "from": "planner",
+                    "to": "codeAgent",
+                    "instruction": "implement the fix",
+                },
+                {"type": "final_answer", "content": "done"},
+            ]
+        )
+        with patch.object(cli_module, "stream_session_events", return_value=events):
+            result = CliRunner().invoke(app, ["run", "task"])
+        self.assertEqual(result.exit_code, 0)
+        self.assertIn("codeAgent", result.stdout)
+        self.assertIn("implement the fix", result.stdout)
+
+    def test_run_streams_ai_deltas_without_duplicating_message(self) -> None:
+        events = iter(
+            [
+                {"type": "ai_delta", "node": "actor", "delta": "Hello "},
+                {"type": "ai_delta", "node": "actor", "delta": "world"},
+                {"type": "ai_message", "node": "actor", "content": "Hello world"},
+                {"type": "final_answer", "content": "done"},
+            ]
+        )
+        with patch.object(cli_module, "stream_session_events", return_value=events):
+            result = CliRunner().invoke(app, ["run", "task"])
+        self.assertEqual(result.exit_code, 0)
+        self.assertEqual(result.stdout.count("Hello world"), 1)
+        self.assertIn("done", result.stdout)
+
     def test_run_renders_user_steer_event(self) -> None:
         events = iter([
             {"type": "user_steer", "node": "actor", "content": "改用 SQLite"},
@@ -158,6 +198,68 @@ class TacoCliTests(unittest.TestCase):
         self.assertIn("multi done", result.stdout)
         multi_stream.assert_called_once()
         self.assertEqual(multi_stream.call_args.kwargs["workflow_mode"], "multi-agent")
+
+
+    def test_trace_fork_and_rewind_commands(self) -> None:
+        import json
+        import tempfile
+        from pathlib import Path
+
+        from tacoagent.cli import app as cli_app
+        from tacoagent.core.run_log import RunLog
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / ".tacoagent" / "traces" / "trace-src"
+            log = RunLog(root, "trace-src")
+            for label in ("one", "two"):
+                log.append(
+                    "run_start",
+                    {"type": "run_start", "task": label, "workflow": "test"},
+                )
+                log.append("user_message", {"type": "user_message", "content": label})
+                log.append("run_end", {"type": "run_end", "status": "completed"})
+
+            forked = CliRunner().invoke(cli_app, ["trace-fork", "trace-src", "-w", directory])
+            self.assertEqual(forked.exit_code, 0)
+            self.assertIn("Forked", forked.stdout)
+            children = [
+                path for path in root.parent.iterdir() if path.name != "trace-src"
+            ]
+            self.assertEqual(len(children), 1)
+            child_header = json.loads(
+                (children[0] / "events.jsonl").read_text(encoding="utf-8").splitlines()[0]
+            )
+            self.assertEqual(child_header["parentSession"], "trace-src")
+            self.assertEqual(child_header["seedLength"], 6)
+
+            (root / "trace.json").write_text(
+                json.dumps(
+                    {
+                        "trace_id": "trace-src",
+                        "status": "completed",
+                        "task_status": "completed",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            rewound = CliRunner().invoke(
+                cli_app, ["trace-rewind", "trace-src", "--at", "3", "-w", directory]
+            )
+            self.assertEqual(rewound.exit_code, 0)
+            self.assertIn("Rewound", rewound.stdout)
+            records = [
+                json.loads(line)
+                for line in (root / "events.jsonl").read_text(encoding="utf-8").splitlines()
+            ]
+            self.assertEqual(len(records), 4)  # header + one turn
+            self.assertEqual(records[-1]["type"], "turn/end")
+            summary = json.loads((root / "trace.json").read_text(encoding="utf-8"))
+            self.assertEqual(summary["status"], "rewound")
+            self.assertEqual(summary["rewind_boundary"], 3)
+            rejected = CliRunner().invoke(
+                cli_app, ["trace-rewind", "trace-src", "--at", "4", "-w", directory]
+            )
+            self.assertEqual(rejected.exit_code, 1)
 
 
 if __name__ == "__main__":

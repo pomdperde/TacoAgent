@@ -6,32 +6,35 @@ import subprocess
 from pathlib import Path
 from unittest.mock import patch
 
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, ToolMessage
 
 from tacoagent.core.runtime import RuntimeState
-from tacoagent.graph.actor_node import (
-    DEFAULT_PHASE_TIME_BUDGETS,
-    PHASE_TURN_LIMITS,
-    _actor_phases_for_attempt,
-    _blocked_tool_reason,
-    _compact_reprompt_messages,
+from tacoagent.graph.actor_budget import (
+    DEFAULT_ACTOR_MAX_TURNS,
+    DEFAULT_ACTOR_TOKEN_BUDGET,
+    _bound_tool_args,
     _dynamic_actor_window,
     _extend_soft_deadline,
-    _phase_tool_rejection,
-    _phase_context,
-    _prompt_tool_result,
     _provider_call_timeout,
-    _restrict_diagnosis_tool,
-    _restrict_first_edit_read,
-    _should_defer_edit,
-    _response_stop_reason,
-    _tool_calls_are_truncated,
+)
+from tacoagent.graph.actor_node import (
+    _compact_reprompt_messages,
+    _prompt_tool_result,
     _verification_succeeded,
     actor_node,
 )
+from tacoagent.graph.actor_policy import (
+    _protected_path_reason,
+    _response_stop_reason,
+    _tool_calls_are_truncated,
+    _tool_policy_rejection,
+)
+from tacoagent.graph.actor_progress import NO_PROGRESS_TURN_LIMIT, ProgressDetector
 from tacoagent.graph.verifier_node import verifier_node, verifier_route
-from tacoagent.graph.verifier_node import _verification_status
-from tacoagent.graph.verifier_node import _run_docker_commands
+from tacoagent.graph.verification_env import (
+    classify_verification as _verification_status,
+    run_docker_commands as _run_docker_commands,
+)
 from tacoagent.graph.verification_feedback import build_verification_feedback
 from tacoagent.graph.multi_agent_supervisor_node import multi_agent_supervisor_node
 
@@ -52,26 +55,6 @@ class FakeBoundModel:
 
 
 class GraphNodeTests(unittest.TestCase):
-    def test_actor_edit_budget_can_complete_recovery_sequence(self) -> None:
-        # Two reads, a failed edit, a recovery read, and a retry need five turns.
-        self.assertGreaterEqual(PHASE_TURN_LIMITS["first_edit"], 5)
-        # A 60-second provider timeout plus one compact retry must fit in the phase.
-        self.assertGreaterEqual(DEFAULT_PHASE_TIME_BUDGETS["first_edit"], 125)
-
-    def test_actor_retry_skips_repeated_full_diagnosis(self) -> None:
-        self.assertEqual(
-            _actor_phases_for_attempt(attempts=1, has_production_patch=True),
-            ("correction", "final_verification"),
-        )
-        self.assertEqual(
-            _actor_phases_for_attempt(attempts=1, has_production_patch=False),
-            ("first_edit", "minimal_verification"),
-        )
-        self.assertIn(
-            "diagnosis",
-            _actor_phases_for_attempt(attempts=0, has_production_patch=False),
-        )
-
     def test_actor_provider_timeout_uses_smallest_remaining_budget(self) -> None:
         self.assertEqual(
             _provider_call_timeout(
@@ -100,6 +83,27 @@ class GraphNodeTests(unittest.TestCase):
         )
         self.assertEqual(soft, 300)
         self.assertEqual(maximum, 500)
+
+    def test_progress_detector_ignores_repeats_and_failed_results(self) -> None:
+        detector = ProgressDetector(no_progress_turn_limit=2)
+        self.assertTrue(detector.record_tool_result(
+            "file_read", {"file_path": "a.py"}, {"ok": True, "content": "x"}
+        ))
+        self.assertFalse(detector.record_tool_result(
+            "file_read", {"file_path": "a.py"}, {"ok": True, "content": "x"}
+        ))
+        self.assertFalse(detector.record_tool_result(
+            "file_edit", {"file_path": "a.py"}, {"ok": False, "error": "failed"}
+        ))
+        self.assertFalse(detector.record_tool_result(
+            "file_edit", {"file_path": "a.py"}, {"ok": False, "policy_blocked": True}
+        ))
+        self.assertEqual(detector.end_turn(False), 1)
+        self.assertFalse(detector.limit_reached())
+        self.assertEqual(detector.end_turn(False), 2)
+        self.assertTrue(detector.limit_reached())
+        self.assertEqual(detector.end_turn(True), 0)
+        self.assertFalse(detector.limit_reached())
 
     def test_actor_progress_extends_only_the_soft_deadline(self) -> None:
         self.assertEqual(
@@ -135,7 +139,7 @@ class GraphNodeTests(unittest.TestCase):
     def test_verifier_runs_commands_in_swebench_docker_image(self) -> None:
         completed = subprocess.CompletedProcess([], 0, stdout="1 passed", stderr="")
         with tempfile.TemporaryDirectory() as directory, patch(
-            "tacoagent.graph.verifier_node.subprocess.run", return_value=completed
+            "tacoagent.graph.verification_env.subprocess.run", return_value=completed
         ) as run:
             result = _run_docker_commands(
                 "swebench/example:latest", Path(directory), ["python -m pytest -q"], timeout=120
@@ -149,60 +153,6 @@ class GraphNodeTests(unittest.TestCase):
         self.assertIn("Cython<3", invocation[-1])
         self.assertIn("pip install -e . --no-build-isolation", invocation[-1])
 
-    def test_actor_hard_phase_tool_permissions(self) -> None:
-        self.assertIn("read-only", _phase_tool_rejection(
-            "diagnosis", "file_edit", first_edits=0, verification_calls=0, correction_edits=0
-        ))
-        self.assertEqual(_phase_tool_rejection(
-            "first_edit", "file_edit", first_edits=0, verification_calls=0, correction_edits=0
-        ), "")
-        self.assertEqual(_phase_tool_rejection(
-            "first_edit", "file_read", first_edits=0, verification_calls=0,
-            correction_edits=0, first_edit_read_calls=0
-        ), "")
-        self.assertIn("already", _phase_tool_rejection(
-            "first_edit", "regex_search", first_edits=0, verification_calls=0,
-            correction_edits=0, first_edit_read_calls=2
-        ))
-        self.assertEqual(_phase_tool_rejection(
-            "first_edit", "file_read", first_edits=0, verification_calls=0,
-            correction_edits=0, first_edit_read_calls=2,
-            edit_retry_pending=True, edit_recovery_read_calls=0,
-        ), "")
-        self.assertIn("recovery", _phase_tool_rejection(
-            "first_edit", "file_read", first_edits=0, verification_calls=0,
-            correction_edits=0, first_edit_read_calls=2,
-            edit_retry_pending=True, edit_recovery_read_calls=1,
-        ))
-        self.assertIn("exactly one", _phase_tool_rejection(
-            "minimal_verification", "command_run", first_edits=1, verification_calls=1, correction_edits=0
-        ))
-        self.assertIn("already", _phase_tool_rejection(
-            "correction", "file_edit", first_edits=1, verification_calls=1, correction_edits=1
-        ))
-
-    def test_first_edit_read_is_bounded(self) -> None:
-        self.assertEqual(
-            _restrict_first_edit_read("file_read", {"file_path": "module.py", "max_chars": 99_000})["max_chars"],
-            12_000,
-        )
-        self.assertEqual(
-            _restrict_first_edit_read("regex_search", {"pattern": "value", "max_results": 500})["max_results"],
-            40,
-        )
-
-    def test_diagnosis_tools_are_tightly_bounded(self) -> None:
-        self.assertEqual(
-            _restrict_diagnosis_tool("file_read", {"max_chars": 100_000})["max_chars"], 8_000
-        )
-        self.assertEqual(
-            _restrict_diagnosis_tool("regex_search", {"max_results": 500})["max_results"], 24
-        )
-        self.assertIn("evidence limit", _phase_tool_rejection(
-            "diagnosis", "file_read", first_edits=0, verification_calls=0,
-            correction_edits=0, diagnosis_tool_calls=3,
-        ))
-
     def test_long_tool_result_is_externalized(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             compact = _prompt_tool_result(
@@ -214,27 +164,6 @@ class GraphNodeTests(unittest.TestCase):
         self.assertLess(len(compact["preview"]), 6_000)
         self.assertEqual(compact["detail_tool"], "memory_get")
 
-    def test_phase_context_drops_full_prior_transcript(self) -> None:
-        messages = _phase_context(
-            {"task": "fix", "plan_summary": "edit", "verification_commands": ["pytest"]},
-            "first_edit",
-            ["old evidence " + "x" * 20_000],
-        )
-        combined = "\n".join(message.content for message in messages)
-        self.assertIn("Prior-phase evidence capsule", combined)
-        self.assertLess(len(combined), 12_000)
-
-    def test_minimal_verification_edit_is_deferred_to_correction(self) -> None:
-        self.assertTrue(_should_defer_edit(
-            "minimal_verification", "file_edit", deferred_exists=False, correction_edits=0
-        ))
-        self.assertFalse(_should_defer_edit(
-            "final_verification", "file_edit", deferred_exists=False, correction_edits=0
-        ))
-        self.assertFalse(_should_defer_edit(
-            "minimal_verification", "file_edit", deferred_exists=True, correction_edits=0
-        ))
-
     def test_policy_reprompt_uses_compact_context(self) -> None:
         messages = _compact_reprompt_messages(
             {
@@ -245,12 +174,12 @@ class GraphNodeTests(unittest.TestCase):
                 "verification_feedback": {"status": "failed"},
                 "layered_memory": {"large": "x" * 100_000},
             },
-            "first_edit",
-            first_edit_read_calls=1,
+            "Recovery after repeated hard-policy blocks.",
         )
         self.assertEqual(len(messages), 3)
         self.assertNotIn("layered_memory", messages[1].content)
-        self.assertIn("file_edit", messages[2].content)
+        self.assertIn("explorer", messages[2].content)
+        self.assertIn("Repeated".lower(), messages[2].content.lower())
 
     def test_actor_detects_truncated_tool_calls(self) -> None:
         response = AIMessage(
@@ -282,54 +211,6 @@ class GraphNodeTests(unittest.TestCase):
 
         self.assertIn("TimeoutError", result["last_actor_summary"])
         self.assertEqual(result["messages"], [])
-
-    def test_actor_loop_policy_forces_edit_after_investigation_budget(self) -> None:
-        reason = _blocked_tool_reason(
-            "regex_search",
-            has_production_patch=False,
-            read_only_calls=6,
-            investigation_limit=6,
-            evidence_calls=0,
-            convergence_limit=4,
-            finalizing=False,
-        )
-        self.assertIn("Investigation budget", reason)
-        self.assertEqual(
-            _blocked_tool_reason(
-                "file_edit",
-                has_production_patch=False,
-                read_only_calls=6,
-                investigation_limit=6,
-                evidence_calls=0,
-                convergence_limit=4,
-                finalizing=False,
-            ),
-            "",
-        )
-
-    def test_actor_loop_policy_stops_post_edit_evidence_sprawl(self) -> None:
-        reason = _blocked_tool_reason(
-            "command_run",
-            has_production_patch=True,
-            read_only_calls=9,
-            investigation_limit=6,
-            evidence_calls=4,
-            convergence_limit=4,
-            finalizing=False,
-        )
-        self.assertIn("Post-edit evidence budget", reason)
-
-    def test_actor_loop_policy_disables_broad_discovery_while_finalizing(self) -> None:
-        reason = _blocked_tool_reason(
-            "list_workspace_files",
-            has_production_patch=True,
-            read_only_calls=1,
-            investigation_limit=6,
-            evidence_calls=1,
-            convergence_limit=4,
-            finalizing=True,
-        )
-        self.assertIn("finalizing", reason)
 
     def test_planner_reads_todo_write_tool_call(self) -> None:
         response = AIMessage(
@@ -390,6 +271,192 @@ class GraphNodeTests(unittest.TestCase):
         self.assertEqual(result["todos"][0]["status"], "completed")
         self.assertEqual(result["last_actor_summary"], "Implemented and checked.")
         self.assertEqual(len(result["messages"]), 3)
+
+    def test_actor_defaults_are_bounded(self) -> None:
+        self.assertGreater(DEFAULT_ACTOR_TOKEN_BUDGET, 0)
+        self.assertGreater(DEFAULT_ACTOR_MAX_TURNS, 0)
+        self.assertGreater(NO_PROGRESS_TURN_LIMIT, 0)
+
+    def test_actor_policy_helpers(self) -> None:
+        self.assertIn("test", _protected_path_reason("tests/test_widget.py"))
+        self.assertIn("configuration", _protected_path_reason("pytest.ini"))
+        self.assertEqual(_protected_path_reason("src/module.py"), "")
+        self.assertIn("Absolute", _tool_policy_rejection(
+            "file_edit", {"file_path": "C:\\outside\\module.py"}
+        ))
+        self.assertEqual(_tool_policy_rejection(
+            "file_read", {"file_path": "tests/test_widget.py"}
+        ), "")
+        self.assertEqual(
+            _bound_tool_args("file_read", {"max_chars": 99_000}, maximum_deadline=1e18)["max_chars"],
+            20_000,
+        )
+        self.assertEqual(
+            _bound_tool_args("command_run", {"command": "pytest", "timeout_seconds": 999}, maximum_deadline=1e18)["timeout_seconds"],
+            180,
+        )
+
+    def test_actor_policy_blocks_test_file_edits(self) -> None:
+        responses = [
+            AIMessage(
+                content="",
+                tool_calls=[{
+                    "id": "edit-1",
+                    "name": "file_edit",
+                    "args": {"file_path": "tests/test_widget.py", "old_text": "a", "new_text": "b"},
+                }],
+            ),
+            AIMessage(content="blocked"),
+        ]
+        with tempfile.TemporaryDirectory() as directory, patch(
+            "tacoagent.graph.actor_node.create_model", return_value=FakeBoundModel(responses)
+        ):
+            result = actor_node({"task": "fix", "runtime": RuntimeState(directory), "todos": []})
+
+        blocked = [
+            message for message in result["messages"]
+            if isinstance(message, ToolMessage) and "policy_blocked" in message.content
+        ]
+        self.assertEqual(len(blocked), 1)
+        self.assertIn("test", blocked[0].content.lower())
+
+    def test_actor_policy_blocks_absolute_path_edits(self) -> None:
+        responses = [
+            AIMessage(
+                content="",
+                tool_calls=[{
+                    "id": "edit-1",
+                    "name": "file_edit",
+                    "args": {"file_path": "C:\\outside\\module.py", "old_text": "a", "new_text": "b"},
+                }],
+            ),
+            AIMessage(content="blocked"),
+        ]
+        with tempfile.TemporaryDirectory() as directory, patch(
+            "tacoagent.graph.actor_node.create_model", return_value=FakeBoundModel(responses)
+        ):
+            result = actor_node({"task": "fix", "runtime": RuntimeState(directory), "todos": []})
+
+        blocked = [
+            message for message in result["messages"]
+            if isinstance(message, ToolMessage) and "policy_blocked" in message.content
+        ]
+        self.assertEqual(len(blocked), 1)
+        self.assertIn("Absolute paths", blocked[0].content)
+
+    def test_actor_allows_many_read_turns_before_edit(self) -> None:
+        responses = []
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for index in range(6):
+                (root / f"module_{index}.py").write_text(f"value = {index}\n", encoding="utf-8")
+                responses.append(AIMessage(
+                    content="",
+                    tool_calls=[{
+                        "id": f"read-{index}",
+                        "name": "file_read",
+                        "args": {"file_path": f"module_{index}.py"},
+                    }],
+                ))
+            (root / "target.py").write_text("old = 1\n", encoding="utf-8")
+            responses.append(AIMessage(
+                content="",
+                tool_calls=[{
+                    "id": "edit-1",
+                    "name": "file_edit",
+                    "args": {
+                        "file_path": "target.py",
+                        "mode": "exact",
+                        "old_text": "old = 1",
+                        "new_text": "old = 2",
+                    },
+                }],
+            ))
+            responses.append(AIMessage(content="done"))
+            with patch(
+                "tacoagent.graph.actor_node.create_model", return_value=FakeBoundModel(responses)
+            ):
+                result = actor_node({"task": "fix", "runtime": RuntimeState(directory), "todos": []})
+            self.assertEqual(
+                Path(directory, "target.py").read_text(encoding="utf-8").strip(), "old = 2"
+            )
+
+        self.assertEqual(result["last_actor_summary"], "done")
+        self.assertFalse(any(
+            isinstance(message, ToolMessage) and '"policy_blocked": true' in message.content
+            for message in result["messages"]
+        ))
+
+    def test_actor_uses_explorer_edit_and_test_runner(self) -> None:
+        responses = [
+            AIMessage(
+                content="",
+                tool_calls=[{
+                    "id": "explore-1",
+                    "name": "explorer",
+                    "args": {"query": "needle"},
+                }],
+            ),
+            AIMessage(
+                content="",
+                tool_calls=[{
+                    "id": "edit-1",
+                    "name": "file_edit",
+                    "args": {
+                        "file_path": "module.py",
+                        "mode": "exact",
+                        "old_text": "needle = 1",
+                        "new_text": "needle = 2",
+                    },
+                }],
+            ),
+            AIMessage(
+                content="",
+                tool_calls=[{
+                    "id": "test-1",
+                    "name": "test_runner",
+                    "args": {"command": "python -c \"print('ok')\"", "timeout_seconds": 30},
+                }],
+            ),
+            AIMessage(content="done"),
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            Path(directory, "module.py").write_text("needle = 1\n", encoding="utf-8")
+            with patch(
+                "tacoagent.graph.actor_node.create_model", return_value=FakeBoundModel(responses)
+            ):
+                result = actor_node({"task": "fix", "runtime": RuntimeState(directory), "todos": []})
+            self.assertEqual(
+                Path(directory, "module.py").read_text(encoding="utf-8").strip(), "needle = 2"
+            )
+
+        self.assertEqual(result["last_actor_summary"], "done")
+        self.assertEqual(len(result["actor_verification_results"]), 1)
+        self.assertEqual(result["actor_verification_results"][0]["status"], "passed")
+
+    def test_actor_respects_turn_budget(self) -> None:
+        responses = [
+            AIMessage(
+                content="",
+                tool_calls=[{
+                    "id": "update-1",
+                    "name": "TodoUpdateTool",
+                    "args": {"id": "todo-1", "status": "completed", "note": ""},
+                }],
+            ),
+        ]
+        with tempfile.TemporaryDirectory() as directory, patch(
+            "tacoagent.graph.actor_node.create_model", return_value=FakeBoundModel(responses)
+        ):
+            result = actor_node({
+                "task": "fix",
+                "runtime": RuntimeState(directory),
+                "todos": [{"id": "todo-1", "content": "Build", "status": "pending", "note": ""}],
+                "actor_max_turns": 1,
+            })
+
+        self.assertEqual(result["actor_usage"]["turns"], 1)
+        self.assertNotIn("actor_phase_usage", result)
 
     def test_supervisor_planner_delegates_search_then_code(self) -> None:
         responses = [
@@ -476,7 +543,19 @@ class GraphNodeTests(unittest.TestCase):
             [handoff["to_agent"] for handoff in result["agent_handoffs"]],
             ["searchAgent", "codeAgent"],
         )
-        self.assertIn(code_message, result["messages"])
+        # messages 隔离：supervisor 只保留自己的 planner + tool_call/tool_message，
+        # 不合并 specialist 内部消息（code_message 不应出现）
+        self.assertNotIn(code_message, result["messages"])
+        # 结构化 handoff contract：每条 handoff 必须带 cost/scope/status/session_turn/turn_index
+        for handoff in result["agent_handoffs"]:
+            self.assertIn("cost", handoff)
+            self.assertIn("tokens", handoff["cost"])
+            self.assertIn("turns", handoff["cost"])
+            self.assertIn("scope", handoff)
+            self.assertIn("status", handoff)
+            self.assertIn("session_turn", handoff)
+            self.assertIn("turn_index", handoff)
+            self.assertIn("triggered_auto_handoff", handoff)
         self.assertEqual(result["supervisor_summary"], "Specialists completed the planned work.")
 
     def test_verifier_combines_review_and_command_results(self) -> None:
@@ -506,7 +585,7 @@ class GraphNodeTests(unittest.TestCase):
         command = "python -m pytest test_widget.py"
         with tempfile.TemporaryDirectory() as directory, patch(
             "tacoagent.graph.verifier_node.create_model", return_value=model
-        ), patch("tacoagent.graph.verifier_node.invoke_tool") as invoke:
+        ), patch("tacoagent.graph.verification_env.invoke_tool") as invoke:
             result = verifier_node({
                 "runtime": RuntimeState(directory),
                 "verification_commands": [command],

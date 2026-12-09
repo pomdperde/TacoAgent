@@ -105,13 +105,19 @@ class CodeAgentTests(unittest.TestCase):
                 "patch_status",
             ],
         )
-        self.assertTrue(any(isinstance(message, ToolMessage) for message in result["messages"]))
-        human = next(message for message in result["messages"] if isinstance(message, HumanMessage))
+        # messages 隔离：specialist 内部消息不回传给 supervisor（避免消息膨胀）
+        self.assertEqual(result["messages"], [])
+        # 但首枪 HumanMessage 的 context 必须正确构建——可通过 FakeModel.seen_messages 拿到
+        human = next(m for m in model.seen_messages if isinstance(m, HumanMessage))
         context = json.loads(human.content)
         self.assertEqual(context["session_context"], "user requested tests")
         memory = context["memory"]
         self.assertNotIn("research_notes", memory["working_memory"])
         self.assertEqual(context["research_notes"], "official recommendation")
+        # usage 字段正确回传（阈值触发 auto_handoff 依赖）
+        self.assertIn("usage", result)
+        self.assertIsInstance(result["usage"]["turns"], int)
+        self.assertIsInstance(result["usage"]["tokens"], int)
         self.assertIn("TodoUpdateTool", {tool.name for tool in model.bound_tools})
 
 

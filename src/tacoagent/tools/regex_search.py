@@ -34,7 +34,7 @@ class RegexSearchTool:
         root = self.workspace.resolve(search_path)
         if not root.exists():
             raise FileNotFoundError(f"Search path does not exist: {search_path}")
-        candidates = [root] if root.is_file() else root.rglob("*")
+        candidates = self.workspace.iter_files(root)
         matches: list[dict[str, object]] = []
         searched_files = 0
         skipped_files = 0
@@ -49,7 +49,7 @@ class RegexSearchTool:
             except ValueError:
                 skipped_files += 1
                 continue
-            if relative.parts[:1] == (".tacoagent",):
+            if self.workspace.is_ignored(relative):
                 continue
             try:
                 safe_candidate = self.workspace.resolve(relative)

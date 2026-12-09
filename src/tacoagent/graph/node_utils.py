@@ -5,6 +5,10 @@ from typing import Any, Callable
 from langchain_core.tools import StructuredTool
 from pydantic import BaseModel, Field
 
+from tacoagent.core.model import iter_model_stream
+from tacoagent.core.provider import usage_event
+from tacoagent.core.run_log import bind_node
+from tacoagent.core.runtime import require_runtime
 from tacoagent.graph.state import TacoGraphState, TodoItem
 from tacoagent.tools import build_structured_tools
 
@@ -14,19 +18,7 @@ Writer = Callable[[dict[str, Any]], None]
 
 def model_usage_event(response: object, *, node: str) -> dict[str, Any]:
     """Normalize provider-reported model usage for evaluation and tracing."""
-    usage = getattr(response, "usage_metadata", None) or {}
-    metadata = getattr(response, "response_metadata", None) or {}
-    fallback = metadata.get("token_usage", {}) if isinstance(metadata, dict) else {}
-    input_tokens = int(usage.get("input_tokens", fallback.get("prompt_tokens", 0)) or 0)
-    output_tokens = int(usage.get("output_tokens", fallback.get("completion_tokens", 0)) or 0)
-    total_tokens = int(usage.get("total_tokens", fallback.get("total_tokens", 0)) or 0)
-    return {
-        "type": "model_usage",
-        "node": node,
-        "input_tokens": input_tokens,
-        "output_tokens": output_tokens,
-        "total_tokens": total_tokens or input_tokens + output_tokens,
-    }
+    return usage_event(response, node=node)
 
 
 class TodoPayload(BaseModel):
@@ -58,6 +50,28 @@ def stream_writer() -> Writer:
         return lambda _event: None
 
 
+def stream_model(
+    agent: Any,
+    messages: Any,
+    writer: Writer,
+    *,
+    node: str,
+    phase: str | None = None,
+) -> Any:
+    """Run a model call, emitting live ``ai_delta`` events as text arrives."""
+    response: Any = None
+    with bind_node(node):
+        for kind, value in iter_model_stream(agent, messages):
+            if kind == "delta":
+                event: dict[str, Any] = {"type": "ai_delta", "node": node, "delta": value}
+                if phase is not None:
+                    event["phase"] = phase
+                writer(event)
+            else:
+                response = value
+    return response
+
+
 def json_object(content: object) -> dict[str, Any]:
     import json
     text = content if isinstance(content, str) else str(content)
@@ -79,18 +93,16 @@ def json_object(content: object) -> dict[str, Any]:
 
 
 def _runtime_workspace(state: TacoGraphState):
-    runtime = state.get("runtime")
-    if runtime is None:
-        raise ValueError("Graph state is missing runtime")
-    return runtime.workspace
+    return require_runtime(state).workspace
 
 
 def build_tools(state: TacoGraphState) -> list[StructuredTool]:
+    runtime = require_runtime(state)
     return build_structured_tools(
-        _runtime_workspace(state),
+        runtime.workspace,
         task_name=state.get("task", "graph task"),
-        approval_mode=state["runtime"].approval_mode,
-        approval_handler=state["runtime"].approval_handler,
+        approval_mode=runtime.approval_mode,
+        approval_handler=runtime.approval_handler,
     )
 
 

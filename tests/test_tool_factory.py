@@ -20,11 +20,14 @@ class StructuredToolFactoryTests(unittest.TestCase):
                 {
                     "list_workspace_files",
                     "file_read",
+                    "code_outline",
                     "file_create",
                     "file_delete",
                     "file_edit",
                     "regex_search",
+                    "explorer",
                     "command_run",
+                    "test_runner",
                     "memory_get",
                 },
             )

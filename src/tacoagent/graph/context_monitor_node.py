@@ -7,7 +7,7 @@ from langchain_core.messages import HumanMessage
 from tacoagent.core.model import create_model
 from tacoagent.graph.node_utils import stream_writer
 from tacoagent.graph.state import TacoGraphState
-from tacoagent.memory import build_layered_memory, format_layered_memory_for_prompt, memory_event
+from tacoagent.memory import MemoryService, format_layered_memory_for_prompt
 
 
 def message_content_text(message: object) -> str:
@@ -54,8 +54,9 @@ def anchored_context_tokens(messages: list[object], extra: object) -> int:
 
 
 def context_monitor_node(state: TacoGraphState) -> dict[str, Any]:
-    memory = build_layered_memory(state, node="context_monitor")
-    stream_writer()(memory_event(memory, node="context_monitor"))
+    memory = MemoryService.from_state(state).emit(
+        stream_writer(), node="context_monitor"
+    )
     memory_payload = HumanMessage(
         content=f"Layered memory snapshot:\n{format_layered_memory_for_prompt(memory)}"
     )
@@ -73,15 +74,19 @@ def context_monitor_node(state: TacoGraphState) -> dict[str, Any]:
     token_limit = int(state.get("context_token_limit", 400_000))
     reserve_tokens = max(0, int(state.get("context_reserve_tokens", min(16_384, token_limit // 5))))
     compression_ratio = float(state.get("context_compression_ratio", 0.65))
-    ratio_threshold = int(token_limit * compression_ratio)
-    # Compress while the prompt is still within a comfortable operating range.
-    # The reserve cap remains authoritative when callers reserve more than 35%.
-    compression_threshold = max(1, min(ratio_threshold, token_limit - reserve_tokens))
+    # T4 dual-threshold design:
+    #   soft_threshold (B1) -> elision (rule-based, zero LLM cost)
+    #   hard_threshold (B2) -> LLM summarization (last resort)
+    soft_threshold = int(token_limit * compression_ratio)
+    hard_threshold = max(1, token_limit - reserve_tokens)
     return {
         "context_token_count": token_count,
         "context_token_count_source": count_source,
-        "context_compression_threshold": compression_threshold,
-        "context_should_compress": token_count > compression_threshold,
+        "context_soft_threshold": soft_threshold,
+        "context_hard_threshold": hard_threshold,
+        "context_compression_threshold": hard_threshold,  # backward-compat alias
+        "context_should_elide": token_count > soft_threshold,
+        "context_should_compress": token_count > hard_threshold,
         "context_next_node": state.get("context_next_node", "verifier"),
     }
 
@@ -89,7 +94,8 @@ def context_monitor_node(state: TacoGraphState) -> dict[str, Any]:
 def context_monitor_route(state: TacoGraphState) -> str:
     if state.get("passed"):
         return "final"
-    if state.get("context_should_compress"):
+    # Route to compressor for either elision (soft) or summarization (hard).
+    if state.get("context_should_elide") or state.get("context_should_compress"):
         return "context_compressor"
     next_node = state.get("context_next_node", "verifier")
     return next_node if next_node in {"actor", "verifier", "final"} else "verifier"

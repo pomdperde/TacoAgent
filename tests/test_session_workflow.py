@@ -109,6 +109,35 @@ class SessionEventTests(unittest.TestCase):
             saved = next(event for event in events if event["type"] == "task_memory_saved")
             self.assertEqual(saved["status"], "completed")
 
+    def test_summary_receives_compact_events_and_total_count(self) -> None:
+        def fake_stream(_task, **_kwargs):
+            yield {"type": "node_output", "node": "actor", "output": "y" * 5000}
+            yield {"type": "intent_route", "intent_route": "workflow"}
+            yield {
+                "type": "tool_call",
+                "name": "file_read",
+                "args": {"file_path": "a.py", "payload": "z" * 5000},
+            }
+            yield {"type": "final_answer", "content": "ok"}
+
+        with tempfile.TemporaryDirectory() as directory, patch(
+            "tacoagent.workflow.session_workflow.generate_task_summary",
+            return_value={"memory_id": "m1", "status": "completed", "summary": "ok"},
+        ) as summary, patch(
+            "tacoagent.workflow.session_workflow.save_task_summary",
+            return_value={},
+        ):
+            list(
+                run_session_event_stream(
+                    "task", session_workspace=directory, stream=fake_stream
+                )
+            )
+
+        events = summary.call_args.args[1]
+        self.assertEqual([event["type"] for event in events], ["tool_call"])
+        self.assertEqual(events[0]["args"], {"file_path": "a.py"})
+        self.assertEqual(summary.call_args.kwargs["event_count"], 4)
+
     def test_closed_stream_records_cancelled_turn(self) -> None:
         def long_stream(_task, **_kwargs):
             yield {"type": "intent_route", "intent_route": "workflow"}

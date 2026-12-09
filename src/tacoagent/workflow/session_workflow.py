@@ -11,6 +11,54 @@ from tacoagent.memory import generate_task_summary, save_task_summary
 
 
 EventStream = Callable[..., Iterator[dict[str, Any]]]
+MAX_SUMMARY_EVENTS = 400
+
+
+def _summary_event(event: dict[str, Any]) -> dict[str, Any] | None:
+    """Keep only what task-memory summarisation reads from a turn event.
+
+    The raw stream carries ``node_output`` events embedding entire message
+    lists. Retaining every event until the turn ends keeps those payloads
+    alive for the whole run, so summarisation gets a trimmed copy instead.
+    """
+    kind = event.get("type")
+    if kind == "plan_snapshot":
+        todos = [
+            {
+                "id": str(item.get("id", "")),
+                "content": str(item.get("content", ""))[:400],
+                "status": str(item.get("status", "pending")),
+            }
+            for item in event.get("todos", [])[:20]
+            if isinstance(item, dict)
+        ]
+        return {
+            "type": kind,
+            "plan_summary": str(event.get("plan_summary", "")),
+            "todos": todos,
+        }
+    if kind == "tool_call":
+        args = event.get("args")
+        kept: dict[str, Any] = {}
+        if isinstance(args, dict):
+            kept = {
+                key: args[key]
+                for key in ("path", "file_path", "filename")
+                if args.get(key)
+            }
+        return {"type": kind, "name": str(event.get("name", "")), "args": kept}
+    if kind == "verifier_result":
+        return {
+            "type": kind,
+            "passed": bool(event.get("passed", False)),
+            "last_error": str(event.get("last_error", ""))[:1000],
+            "checks": [
+                dict(item)
+                for item in event.get("checks", [])
+                if isinstance(item, dict)
+            ][:20],
+        }
+    return None
 
 
 def run_session_event_stream(
@@ -42,7 +90,8 @@ def _run_session_event_stream(
     turn = manager.start_turn(task)
     route = "chat"
     final_content = ""
-    task_events: list[dict[str, Any]] = []
+    summary_events: list[dict[str, Any]] = []
+    event_count = 0
     yield {
         "type": "session_turn",
         "session_id": turn.session_id,
@@ -58,7 +107,10 @@ def _run_session_event_stream(
             session_turn=turn.number,
             **(stream_kwargs or {}),
         ):
-            task_events.append(event)
+            event_count += 1
+            compact = _summary_event(event)
+            if compact is not None and len(summary_events) < MAX_SUMMARY_EVENTS:
+                summary_events.append(compact)
             if event.get("type") == "intent_route":
                 candidate = str(event.get("intent_route", ""))
                 route = candidate if candidate in {"chat", "workflow"} else "chat"
@@ -98,11 +150,12 @@ def _run_session_event_stream(
     if route == "workflow":
         memory = generate_task_summary(
             task,
-            task_events,
+            summary_events,
             final_answer=final_content,
             route=route,
             session_id=turn.session_id,
             session_turn=turn.number,
+            event_count=event_count,
         )
     manager.complete_turn(
         turn,
@@ -144,6 +197,8 @@ def stream_session_events(
     user_id: str | None = None,
     session_id: str | None = None,
     user_channel: Any = None,
+    approval_mode: str = "inline",
+    approval_handler: Any = None,
 ) -> Iterator[dict[str, Any]]:
     """Dispatch a persistent turn to any of TacoAgent's workflow modes."""
     if (user_id is None) != (session_id is None):
@@ -156,17 +211,31 @@ def stream_session_events(
         from tacoagent.workflow.multi_agent_workflow import stream_multi_agent_workflow_events
 
         selected = stream_multi_agent_workflow_events
-        kwargs = {"max_attempts": max_attempts, "user_channel": user_channel}
+        kwargs = {
+            "max_attempts": max_attempts,
+            "user_channel": user_channel,
+            "approval_mode": approval_mode,
+            "approval_handler": approval_handler,
+        }
     elif mode == "react":
         from tacoagent.workflow.react_workflow import stream_react_workflow_events
 
         selected = stream_react_workflow_events
-        kwargs = {"max_loops": max_attempts}
+        kwargs = {
+            "max_loops": max_attempts,
+            "approval_mode": approval_mode,
+            "approval_handler": approval_handler,
+        }
     elif mode in {"single-agent", "graph"}:
         from tacoagent.workflow.single_agent_workflow import stream_workflow_events
 
         selected = stream_workflow_events
-        kwargs = {"max_attempts": max_attempts, "user_channel": user_channel}
+        kwargs = {
+            "max_attempts": max_attempts,
+            "user_channel": user_channel,
+            "approval_mode": approval_mode,
+            "approval_handler": approval_handler,
+        }
     else:
         raise ValueError(f"Unknown workflow mode: {workflow_mode}")
     return run_session_event_stream(

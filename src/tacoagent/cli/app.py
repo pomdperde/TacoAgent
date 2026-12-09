@@ -1,6 +1,10 @@
+from __future__ import annotations
+
+import subprocess
+import sys
 from enum import Enum
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any
 
 import typer
 from rich.console import Console
@@ -8,17 +12,30 @@ from rich.panel import Panel
 from rich.pretty import Pretty
 
 from tacoagent import __version__
+from tacoagent.core.approval import ApprovalDecision, ApprovalRequest
+from tacoagent.core.model import model_config_summary
 from tacoagent.core.user_channel import UserChannel
 from tacoagent.workflow import stream_session_events
 
 
 app = typer.Typer(
     name="taco",
-    no_args_is_help=True,
+    no_args_is_help=False,
     add_completion=False,
-    help="TacoAgent — a workspace-scoped LangGraph agent.",
+    help="TacoAgent — 本地代码助手。默认在当前目录里对话式读写代码。",
 )
 console = Console()
+
+
+WORKSPACE_HELP = "代码工作区目录，默认为当前目录。"
+SPINNER_NODES = {
+    "single_agent_planner",
+    "actor",
+    "verifier",
+    "multi_agent_supervisor",
+    "react",
+    "chat_responder",
+}
 
 
 class WorkflowMode(str, Enum):
@@ -28,6 +45,22 @@ class WorkflowMode(str, Enum):
     GRAPH = "graph"
     REACT = "react"
 
+@app.callback(invoke_without_command=True)
+def _entry(
+    ctx: typer.Context,
+    workspace: Annotated[Path, typer.Option("--workspace", "-w", help=WORKSPACE_HELP)] = Path("."),
+) -> None:
+    """在没有子命令时直接进入本地代码助手会话。"""
+    if ctx.invoked_subcommand is None:
+        _chat_loop(
+            workspace=workspace,
+            user=None,
+            session=None,
+            max_attempts=3,
+            mode=WorkflowMode.MULTI_AGENT,
+        )
+
+
 def _run_and_render(
     task: str,
     workspace: Path,
@@ -35,91 +68,219 @@ def _run_and_render(
     workflow_mode: WorkflowMode = WorkflowMode.SINGLE_AGENT,
     user_id: str | None = None,
     session_id: str | None = None,
-    user_channel: UserChannel | None = None,
+    *,
+    approval_mode: str = "inline",
+    approval_handler: Any = None,
 ) -> None:
     try:
         extra: dict = {}
         if user_id is not None or session_id is not None:
             extra.update({"user_id": user_id, "session_id": session_id})
-        if user_channel is not None:
-            extra["user_channel"] = user_channel
         events = stream_session_events(
             task,
             session_workspace=workspace,
             workflow_mode=workflow_mode.value,
             max_attempts=max_attempts,
+            approval_mode=approval_mode,
+            approval_handler=approval_handler,
             **extra,
         )
-        for event in events:
-            event_type = event["type"]
-            if event_type == "session_turn":
-                console.print(
-                    f"[dim]— session {event.get('session_id', '?')} · "
-                    f"turn {event.get('turn', '?')} —[/]"
-                )
-            elif event_type == "user_steer":
-                console.print(
-                    f"\n[bold green]User steer injected[/] ({event.get('node', '?')}): "
-                    f"{event.get('content', '')}"
-                )
-            elif event_type == "node_start":
-                console.print(f"\n[bold magenta]▶ {event.get('node', 'node')}[/]")
-            elif event_type == "node_output":
-                console.print(
-                    f"[bold magenta]● {event.get('node', 'node')} output[/]"
-                )
-                console.print(Pretty(event.get("output", {})))
-            elif event_type == "plan_snapshot":
-                console.print("\n[bold blue]📋 Planner[/]")
-                console.print(str(event.get("plan_summary", "")))
-                for todo in event.get("todos", []):
-                    console.print(
-                        f"  {todo.get('id', '?')} [{todo.get('status', 'pending')}] "
-                        f"{todo.get('content', '')}"
-                    )
-            elif event_type == "ai_message":
-                content = str(event.get("content", "")).strip()
-                if content:
-                    console.print(f"[dim]{content}[/]")
-            elif event_type == "tool_call":
-                console.print(f"\n[bold cyan]🔧 {event.get('name', 'tool')}[/]")
-                console.print(Pretty(event.get("args", {})))
-            elif event_type == "tool_result":
-                result = event.get("result", {})
-                ok = not isinstance(result, dict) or result.get("ok") is not False
-                console.print(f"{'✅' if ok else '❌'} [bold]Tool result[/]")
-                console.print(Pretty(result))
-            elif event_type == "actor_summary":
-                console.print("\n[bold yellow]🔧 Actor[/]")
-                console.print(str(event.get("content", "")))
-            elif event_type == "verifier_result":
-                passed = bool(event.get("passed"))
-                color = "green" if passed else "red"
-                marker = "✅" if passed else "❌"
-                console.print(
-                    f"\n[bold {color}]{marker} Verifier — attempt "
-                    f"{event.get('attempts', 0)}[/]"
-                )
-                if event.get("last_error"):
-                    console.print(str(event["last_error"]))
-                if event.get("results"):
-                    console.print(Pretty(event["results"]))
-            elif event_type == "final_answer":
-                console.print(Panel(str(event.get("content", "")), title="🌮 TacoAgent"))
+        _render_events(events)
     except Exception as exc:
         console.print(f"[bold red]TacoAgent failed:[/] {type(exc).__name__}: {exc}")
         raise typer.Exit(code=1) from exc
 
 
+def _compact(value: Any, limit: int = 240) -> str:
+    text = " ".join(str(value or "").split())
+    return text if len(text) <= limit else text[: max(0, limit - 1)] + "…"
+
+
+def _tool_call_text(name: str, args: Any) -> str:
+    data = args if isinstance(args, dict) else {}
+    if name in {"file_read", "file_edit", "file_create", "file_delete", "code_outline"}:
+        return str(data.get("file_path", ""))
+    if name == "regex_search":
+        return f"/{data.get('pattern', '')}/  in {data.get('path', '.')}"
+    if name == "command_run":
+        return _compact(data.get("command", ""), 160)
+    if name == "list_workspace_files":
+        return f"limit={data.get('limit', 50)}"
+    if name == "memory_get":
+        return str(data.get("memory_id", ""))
+    if name == "TodoUpdateTool":
+        return f"{data.get('id', '?')} → {data.get('status', '?')}"
+    return _compact(data, 160)
+
+
+def _tool_result_text(name: str, result: Any) -> tuple[bool, str]:
+    if not isinstance(result, dict):
+        return True, _compact(result)
+    if result.get("ok") is False:
+        reason = result.get("error") or result.get("reason") or result
+        return False, _compact(reason, 220)
+    change = str(result.get("change_id", ""))[:8]
+    if name == "file_edit":
+        return True, (
+            f"{result.get('path', '')} · {result.get('characters_before')}→"
+            f"{result.get('characters_after')} chars"
+            + (f" · /undo {change}" if change else "")
+        )
+    if name == "file_create":
+        return True, (
+            f"{result.get('path', '')} · {result.get('characters', 0)} chars"
+            + (f" · /undo {change}" if change else "")
+        )
+    if name == "file_delete":
+        return True, f"{result.get('path', '')}" + (f" · /undo {change}" if change else "")
+    if name == "file_read":
+        return True, f"{result.get('path', '')} · {result.get('characters', 0)} chars"
+    if name == "regex_search":
+        return True, (
+            f"{result.get('match_count', 0)} match(es) · "
+            f"{result.get('searched_files', 0)} file(s) searched"
+        )
+    if name == "command_run":
+        code = result.get("exit_code")
+        return bool(result.get("ok")), f"exit {code}" if code is not None else "no exit code"
+    if name == "code_outline":
+        items = result.get("items") or result.get("outline") or []
+        count = len(items) if isinstance(items, list) else 0
+        return True, f"{result.get('path', '')} · {count} symbol(s)"
+    if name == "list_workspace_files":
+        files = result.get("files", [])
+        return True, f"{len(files) if isinstance(files, list) else 0} file(s)"
+    return True, "ok"
+
+
+def _render_events(events: Any) -> None:
+    """Render the event stream, printing model text live as it arrives."""
+    active_node: str | None = None
+    streamed = ""
+    last_stream = {"node": "", "text": ""}
+    for event in events:
+        if event.get("type") == "ai_delta":
+            node = str(event.get("node", ""))
+            delta = str(event.get("delta", ""))
+            if not delta:
+                continue
+            if active_node is not None and node != active_node:
+                console.print()
+                active_node, streamed = None, ""
+            if active_node is None:
+                last_stream = {"node": node, "text": ""}
+            active_node = node
+            console.out(delta, end="", style="dim")
+            streamed += delta
+            last_stream["text"] = streamed
+            continue
+        if active_node is not None:
+            console.print()
+            active_node, streamed = None, ""
+        # The full message is replayed after streaming; don't print it twice.
+        replay = event.get("type") in {"ai_message", "actor_summary"} or (
+            event.get("type") == "final_answer" and event.get("streamed")
+        )
+        if replay:
+            content = str(event.get("content", "")).strip()
+            if content and content == last_stream["text"].strip():
+                last_stream = {"node": "", "text": ""}
+                continue
+        _render_event(event)
+    if active_node is not None:
+        console.print()
+
+
+def _render_event(event: dict[str, Any]) -> None:
+    event_type = event.get("type")
+    if event_type == "session_turn":
+        console.print(
+            f"[dim]— session {str(event.get('session_id', '?'))[:8]} · "
+            f"turn {event.get('turn', '?')} —[/]"
+        )
+    elif event_type == "user_steer":
+        console.print(
+            f"\n[bold green]User steer injected[/] ({event.get('node', '?')}): "
+            f"{event.get('content', '')}"
+        )
+    elif event_type == "node_start":
+        if event.get("node") in SPINNER_NODES:
+            console.print(f"[dim]▸ {event.get('node')}[/]")
+    elif event_type == "plan_snapshot":
+        console.print("\n[bold blue]📋 Planner[/]")
+        summary = str(event.get("plan_summary", "")).strip()
+        if summary:
+            console.print(summary)
+        markers = {"completed": "✔", "in_progress": "▶", "blocked": "✖"}
+        for todo in event.get("todos", []):
+            status = str(todo.get("status", "pending"))
+            console.print(
+                f"  [dim]{markers.get(status, '·')} {todo.get('id', '?')} "
+                f"[{status}][/] {todo.get('content', '')}"
+            )
+    elif event_type == "handoff":
+        console.print(
+            f"[bold magenta]↪ 委派[/] {event.get('from', 'planner')} → "
+            f"[bold]{event.get('to', 'agent')}[/] "
+            f"[dim]{_compact(event.get('instruction', ''), 160)}[/]"
+        )
+    elif event_type == "patch_status":
+        files = event.get("changed_files")
+        if isinstance(files, list) and files:
+            console.print(f"  [green]Δ {len(files)} file(s) changed[/]")
+    elif event_type == "tool_call":
+        name = str(event.get("name", "tool"))
+        console.print(f"[bold cyan]🔧 {name}[/] [dim]{_tool_call_text(name, event.get('args'))}[/]")
+    elif event_type == "tool_result":
+        name = str(event.get("name", "tool"))
+        ok, summary = _tool_result_text(name, event.get("result", {}))
+        style = "green" if ok else "red"
+        console.print(f"  [{style}]{'✓' if ok else '✗'}[/] [dim]{summary}[/]")
+    elif event_type == "tool_policy_blocked":
+        console.print(
+            f"  [yellow]⚠ {event.get('tool', 'tool')} 被策略跳过："
+            f"{_compact(event.get('reason', ''), 200)}[/]"
+        )
+    elif event_type == "ai_message":
+        content = str(event.get("content", "")).strip()
+        if content:
+            console.print(f"[dim]{_compact(content, 800)}[/]")
+    elif event_type == "actor_summary":
+        content = str(event.get("content", "")).strip()
+        if content:
+            console.print("\n[bold yellow]🔧 Actor[/]")
+            console.print(content)
+    elif event_type == "provider_retry":
+        console.print(f"[dim]↻ retry #{event.get('retry', '?')} ({event.get('reason', '')})[/]")
+    elif event_type == "actor_model_error":
+        console.print(f"[red]model error: {_compact(event.get('error', ''), 240)}[/]")
+    elif event_type == "verifier_result":
+        passed = bool(event.get("passed"))
+        color = "green" if passed else "red"
+        marker = "✅" if passed else "❌"
+        console.print(
+            f"\n[bold {color}]{marker} Verifier — attempt "
+            f"{event.get('attempts', 0)}[/]"
+        )
+        if event.get("last_error"):
+            console.print(_compact(event["last_error"], 600))
+        if event.get("results"):
+            console.print(Pretty(event["results"]))
+    elif event_type == "final_answer":
+        console.print(Panel(str(event.get("content", "")), title="🌮 TacoAgent"))
+    elif event_type == "workflow_error":
+        console.print(f"[bold red]Workflow error:[/] {_compact(event.get('error', ''), 600)}")
+
+
 @app.command()
 def run(
-    task: Annotated[str, typer.Argument(help="Task for TacoAgent.")],
+    task: Annotated[str, typer.Argument(help="交给 TacoAgent 的任务。")],
     user: Annotated[str | None, typer.Option("--user")] = None,
     session: Annotated[str | None, typer.Option("--session")] = None,
     workspace: Annotated[
         Path,
-        typer.Option("--workspace", "-w", help="Workspace available to the agent."),
-    ] = Path("workspace"),
+        typer.Option("--workspace", "-w", help=WORKSPACE_HELP),
+    ] = Path("."),
     max_attempts: Annotated[
         int,
         typer.Option("--max-attempts", min=1, max=20, help="Maximum verification attempts."),
@@ -134,13 +295,26 @@ def run(
                 "single-agent (ReAct). Legacy graph/react values are also accepted."
             ),
         ),
-    ] = WorkflowMode.SINGLE_AGENT,
+    ] = WorkflowMode.MULTI_AGENT,
+    approve: Annotated[
+        bool,
+        typer.Option(
+            "--approve",
+            help="自动允许高风险命令（安装依赖、网络下载、启动服务等）。",
+        ),
+    ] = False,
 ) -> None:
-    """Run a task in multi-agent or single-agent mode."""
-    channel = UserChannel()
-    channel.start_stdin_reader()
-    _run_and_render(task, workspace, max_attempts, workflow_mode, user, session,
-                    user_channel=channel)
+    """执行单个任务（默认在当前目录）。"""
+    _run_and_render(
+        task,
+        workspace,
+        max_attempts,
+        workflow_mode,
+        user,
+        session,
+        approval_mode="inline",
+        approval_handler=_auto_approval if approve else _confirm_approval,
+    )
 
 
 @app.command()
@@ -149,8 +323,8 @@ def chat(
     session: Annotated[str | None, typer.Option("--session")] = None,
     workspace: Annotated[
         Path,
-        typer.Option("--workspace", "-w", help="Workspace available to the agent."),
-    ] = Path("workspace"),
+        typer.Option("--workspace", "-w", help=WORKSPACE_HELP),
+    ] = Path("."),
     max_attempts: Annotated[
         int,
         typer.Option("--max-attempts", min=1, max=20, help="Maximum verification attempts per turn."),
@@ -162,19 +336,67 @@ def chat(
             "--mode",
             help="Agent mode for each turn: multi-agent or single-agent.",
         ),
-    ] = WorkflowMode.SINGLE_AGENT,
+    ] = WorkflowMode.MULTI_AGENT,
 ) -> None:
-    """Start a multi-turn terminal session; /help for commands, /exit to leave."""
-    mode = workflow_mode
+    """在当前目录启动本地代码助手会话；/help 查看命令，/exit 退出。"""
+    _chat_loop(
+        workspace=workspace,
+        user=user,
+        session=session,
+        max_attempts=max_attempts,
+        mode=workflow_mode,
+    )
+
+
+class _SessionApproval:
+    """本次会话内的高风险命令审批策略。"""
+
+    def __init__(self) -> None:
+        self.auto_approve = False
+
+    def __call__(self, request: ApprovalRequest) -> ApprovalDecision:
+        if self.auto_approve:
+            return ApprovalDecision(True, "auto-approved for this session")
+        console.print(
+            f"[yellow]⚠ 高风险命令需要确认[/]（{request.risk_reason}）: "
+            f"[bold]{request.command}[/]"
+        )
+        console.print("[dim]已跳过。输入 /approve on 可在本会话内自动允许此类命令。[/]")
+        return ApprovalDecision(False, "denied: run /approve on to allow risky commands")
+
+
+def _auto_approval(_request: ApprovalRequest) -> ApprovalDecision:
+    return ApprovalDecision(True, "approved by --approve")
+
+
+def _confirm_approval(request: ApprovalRequest) -> ApprovalDecision:
+    console.print(
+        f"[yellow]⚠ 高风险命令[/]（{request.risk_reason}）: [bold]{request.command}[/]"
+    )
+    if not sys.stdin.isatty():
+        return ApprovalDecision(False, "non-interactive session; pass --approve to allow")
+    approved = typer.confirm("是否执行？", default=False)
+    return ApprovalDecision(approved, "approved by user" if approved else "denied by user")
+
+
+def _chat_loop(
+    *,
+    workspace: Path,
+    user: str | None,
+    session: str | None,
+    max_attempts: int,
+    mode: WorkflowMode,
+) -> None:
+    workspace_path = Path(workspace).expanduser().resolve()
+    approval = _SessionApproval()
     channel = UserChannel()
     channel.start_stdin_reader()
-    console.print(f"[bold yellow]🌮 TacoAgent[/] session terminal — [dim]{workspace.resolve()}[/]")
-    console.print(
-        "[dim]Type a task in natural language. While the agent runs, type a new\n"
-        "requirement and press Enter to steer it at the next step boundary.\n"
-        "/help for commands, /exit to quit.[/]"
-    )
+    _print_banner(workspace_path, mode)
     while True:
+        if channel.pending:
+            console.print(
+                f"[dim]▶ {channel.pending} queued message(s) — running them in order[/]"
+            )
         console.print("[bold cyan]You> [/]", end="")
         task: str | None = None
         while task is None:
@@ -197,11 +419,42 @@ def chat(
         if folded == "/mode" or folded.startswith("/mode "):
             parts = task.split(maxsplit=1)
             choice = parts[1].strip().lower() if len(parts) == 2 else ""
-            if choice in {"single-agent", "multi-agent"}:
+            if choice in {"single-agent", "multi-agent", "react"}:
                 mode = WorkflowMode(choice)
                 console.print(f"[green]Switched to {mode.value} mode.[/]")
             else:
-                console.print(f"[dim]Current mode: {mode.value}[/] — [red]usage: /mode single-agent|multi-agent[/]")
+                console.print(f"[dim]Current mode: {mode.value}[/] — [red]usage: /mode single-agent|multi-agent|react[/]")
+            continue
+        if folded in {"/files", "/ls"}:
+            _show_workspace_files(workspace_path)
+            continue
+        if folded == "/diff":
+            _show_workspace_diff(workspace_path)
+            continue
+        if folded == "/undo" or folded.startswith("/undo "):
+            parts = task.split(maxsplit=1)
+            _undo_change(workspace_path, parts[1].strip() if len(parts) == 2 else None)
+            continue
+        if folded == "/model":
+            _show_model()
+            continue
+        if folded == "/approve" or folded.startswith("/approve "):
+            parts = task.split(maxsplit=1)
+            choice = parts[1].strip().lower() if len(parts) == 2 else "on"
+            if choice in {"on", "off"}:
+                approval.auto_approve = choice == "on"
+                console.print(
+                    "[green]高风险命令自动放行：[/]"
+                    + ("开启（本会话有效）" if approval.auto_approve else "关闭")
+                )
+            else:
+                console.print("[red]usage: /approve on|off[/]")
+            continue
+        if folded in {"/clear", "/reset"}:
+            from tacoagent.core.session import reset_session
+
+            fresh = reset_session(workspace_path)
+            console.print(f"[green]已开启新会话：[/] {fresh['session_id']}")
             continue
         if folded == "/new":
             if user is None:
@@ -213,28 +466,180 @@ def chat(
                 console.print(f"[green]New session:[/] {session_id}\n[dim]{path}[/]")
             continue
         try:
-            _run_and_render(task, workspace, max_attempts, mode, user, session,
-                            user_channel=channel)
+            _run_and_render(
+                task,
+                workspace_path,
+                max_attempts,
+                mode,
+                user,
+                session,
+                approval_mode="inline",
+                approval_handler=approval,
+            )
         except KeyboardInterrupt:
             console.print("\n[yellow]Turn interrupted — session state saved.[/]")
+
+
+def _print_banner(workspace: Path, mode: WorkflowMode) -> None:
+    console.print(f"[bold yellow]🌮 TacoAgent[/] {__version__} — 本地代码助手")
+    console.print(f"[dim]workspace:[/] {workspace}")
+    console.print(f"[dim]mode:[/] {mode.value}")
+    branch = _git_branch(workspace)
+    if branch:
+        console.print(f"[dim]git branch:[/] {branch}")
+    summary = model_config_summary()
+    if summary["configured"]:
+        console.print(
+            f"[dim]model:[/] {summary['model']}  [dim]endpoint:[/] {summary['base_url']}"
+        )
+    else:
+        console.print(
+            "[yellow]未配置模型密钥[/] — 在 .env 中填写 TACO_API_KEY 或 OPENAI_API_KEY。"
+        )
+    try:
+        from tacoagent.core.session import SessionManager
+
+        manager = SessionManager(workspace)
+        console.print(
+            f"[dim]session:[/] {manager.session_id} · turn {manager.session['turn_index']}"
+        )
+    except Exception:
+        pass
+    console.print(
+        "[dim]直接输入任务开始。运行中继续输入会排队执行；"
+        "/help 查看命令，/exit 退出。[/]"
+    )
+
+
+def _git_run(workspace: Path, *args: str, timeout: float = 20.0):
+    try:
+        return subprocess.run(
+            ["git", "-C", str(workspace), *args],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _git_branch(workspace: Path) -> str:
+    result = _git_run(workspace, "rev-parse", "--abbrev-ref", "HEAD")
+    if result is None or result.returncode != 0:
+        return ""
+    name = result.stdout.strip()
+    return "" if not name or name == "HEAD" else name
+
+
+def _show_workspace_files(workspace: Path) -> None:
+    from tacoagent.core.workspace import WorkspaceSandbox
+
+    files = WorkspaceSandbox(workspace).files(limit=80)
+    if not files:
+        console.print("[dim]工作区没有可列出的文件。[/]")
+        return
+    console.print("\n".join(files))
+    console.print("[dim]（最多显示 80 个文件）[/]")
+
+
+def _show_workspace_diff(workspace: Path) -> None:
+    stat = _git_run(workspace, "diff", "--stat")
+    if stat is None:
+        console.print("[yellow]git 不可用，无法显示差异。[/]")
+        return
+    if stat.returncode != 0:
+        console.print("[dim]当前目录不是 git 仓库，无法显示差异。[/]")
+        return
+    if not stat.stdout.strip():
+        console.print("[dim]没有未提交的改动。[/]")
+        return
+    console.print(stat.stdout.rstrip())
+    diff = _git_run(workspace, "diff", "--unified=3")
+    if diff is None or diff.returncode != 0 or not diff.stdout.strip():
+        return
+    lines = diff.stdout.splitlines()
+    limit = 300
+    for line in lines[:limit]:
+        if line.startswith(("+++", "---")):
+            style = "bold"
+        elif line.startswith("+"):
+            style = "green"
+        elif line.startswith("-"):
+            style = "red"
+        elif line.startswith("@@"):
+            style = "cyan"
+        else:
+            style = "dim"
+        console.print(line, style=style)
+    if len(lines) > limit:
+        console.print(
+            f"[dim]... 省略 {len(lines) - limit} 行（运行 git diff 查看完整内容）[/]"
+        )
+
+
+def _undo_change(workspace: Path, target: str | None) -> None:
+    from tacoagent.core.file_journal import FileJournal
+
+    try:
+        journal = FileJournal(workspace)
+        entries = [item for item in journal.entries() if item.get("status") == "applied"]
+    except (OSError, ValueError) as exc:
+        console.print(f"[red]无法读取改动记录：{exc}[/]")
+        return
+    if target:
+        matches = [item for item in entries if str(item.get("id", "")).startswith(target)]
+        if len(matches) != 1:
+            console.print(f"[red]未找到唯一的改动：{target}[/]")
+            return
+        entry = matches[0]
+    elif entries:
+        entry = entries[-1]
+    else:
+        console.print("[dim]没有可撤销的改动。[/]")
+        return
+    result = journal.rollback(entry["id"])
+    if result.get("ok"):
+        console.print(
+            f"[green]✓ 已撤销[/] {result.get('path', entry.get('path', ''))} "
+            f"[dim]({result.get('status')})[/]"
+        )
+    else:
+        console.print(f"[red]撤销失败：[/] {result.get('error', result)}")
+
+
+def _show_model() -> None:
+    summary = model_config_summary()
+    console.print(f"[bold]model[/]     {summary['model']}")
+    console.print(f"[bold]endpoint[/]  {summary['base_url']}")
+    if summary["configured"]:
+        console.print(f"[bold]api key[/]   已通过 {summary['api_key_env']} 配置")
+    else:
+        console.print("[yellow]未配置密钥：在 .env 中设置 TACO_API_KEY 或 OPENAI_API_KEY。[/]")
 
 
 def _chat_help() -> None:
     console.print(
         "[bold]Commands[/]\n"
-        "  /help            Show this help\n"
-        "  /mode <mode>     Switch agent mode: single-agent | multi-agent\n"
-        "  /new             Create and switch to a new isolated session (needs --user)\n"
-        "  /exit            Leave the terminal (Ctrl+D also works; Ctrl+C cancels the current turn)\n"
-        "Anything else is sent to the agent as a task. Text typed while the agent runs\n"
-        "is injected as a steering requirement at the next step boundary."
+        "  /help            显示帮助\n"
+        "  /mode <mode>     切换工作流：multi-agent（默认）| single-agent | react\n"
+        "  /files           列出工作区文件\n"
+        "  /diff            查看当前未提交的改动\n"
+        "  /undo [id]       撤销最近一次（或指定）文件改动\n"
+        "  /model           查看当前模型与接口配置\n"
+        "  /approve on|off  本会话内自动放行高风险命令\n"
+        "  /clear           归档当前会话并开始新会话\n"
+        "  /new             创建隔离会话副本（需要 --user）\n"
+        "  /exit            退出（Ctrl+D 亦可；Ctrl+C 取消当前回合）\n"
+        "其他输入会作为任务交给 Agent。运行中输入的文本会排队，依次执行。"
     )
 
 
 @app.command("session-new")
 def session_new(
     user: Annotated[str, typer.Option("--user")],
-    workspace: Annotated[Path, typer.Option("--workspace", "-w")] = Path("workspace"),
+    workspace: Annotated[Path, typer.Option("--workspace", "-w", help=WORKSPACE_HELP)] = Path("."),
 ) -> None:
     """Create an isolated session copy for a local user identity."""
     from tacoagent.core.session_space import SessionSpace
@@ -245,7 +650,7 @@ def session_new(
 @app.command("session-list")
 def session_list(
     user: Annotated[str, typer.Option("--user")],
-    workspace: Annotated[Path, typer.Option("--workspace", "-w")] = Path("workspace"),
+    workspace: Annotated[Path, typer.Option("--workspace", "-w", help=WORKSPACE_HELP)] = Path("."),
 ) -> None:
     """List sessions belonging to this local user identity."""
     from tacoagent.core.session_space import SessionSpace
@@ -262,7 +667,7 @@ def info() -> None:
 @app.command()
 def rollback(
     change_id: Annotated[str | None, typer.Argument(help="Change ID to undo; omit to list changes.")] = None,
-    workspace: Annotated[Path, typer.Option("--workspace", "-w")] = Path("workspace"),
+    workspace: Annotated[Path, typer.Option("--workspace", "-w", help=WORKSPACE_HELP)] = Path("."),
     user: Annotated[str | None, typer.Option("--user")] = None,
     session: Annotated[str | None, typer.Option("--session")] = None,
 ) -> None:
@@ -291,7 +696,7 @@ def rollback(
 
 @app.command("propose-merge")
 def propose_merge(
-    workspace: Annotated[Path, typer.Option("--workspace", "-w")] = Path("workspace"),
+    workspace: Annotated[Path, typer.Option("--workspace", "-w", help=WORKSPACE_HELP)] = Path("."),
     user: Annotated[str | None, typer.Option("--user")] = None,
     session: Annotated[str | None, typer.Option("--session")] = None,
 ) -> None:
@@ -405,7 +810,7 @@ def propose_merge(
 
 @app.command("memory-prune")
 def memory_prune(
-    workspace: Annotated[Path, typer.Option("--workspace", "-w")] = Path("workspace"),
+    workspace: Annotated[Path, typer.Option("--workspace", "-w", help=WORKSPACE_HELP)] = Path("."),
     keep_latest: Annotated[
         int | None,
         typer.Option("--keep-latest", min=0, help="Delete all but the newest N memories."),
@@ -467,7 +872,7 @@ def memory_prune(
 
 @app.command("memory-score")
 def memory_score(
-    workspace: Annotated[Path, typer.Option("--workspace", "-w")] = Path("workspace"),
+    workspace: Annotated[Path, typer.Option("--workspace", "-w", help=WORKSPACE_HELP)] = Path("."),
     limit: Annotated[int, typer.Option("--limit", "-n", min=1, max=200)] = 30,
 ) -> None:
     """Show long-term value scores for stored memories (read-only, lowest first).
@@ -506,7 +911,7 @@ def trace_show(
         str | None,
         typer.Argument(help="Trace ID to inspect; omit to list stored traces."),
     ] = None,
-    workspace: Annotated[Path, typer.Option("--workspace", "-w")] = Path("workspace"),
+    workspace: Annotated[Path, typer.Option("--workspace", "-w", help=WORKSPACE_HELP)] = Path("."),
     events: Annotated[
         bool,
         typer.Option("--events", help="Print every raw event from events.jsonl instead of the summary."),
@@ -548,6 +953,16 @@ def _trace_list(traces_root: Path) -> None:
             f"[{color}]{status:>10}[/] {path.name}  [dim]{task}{tail}[/]"
         )
     console.print("\n[dim]Use: taco trace-show <trace-id> for details.[/]")
+
+
+def _event_clock(event: dict) -> str:
+    moment = event.get("time")
+    if isinstance(moment, (int, float)):
+        from datetime import datetime
+
+        return datetime.fromtimestamp(moment / 1000).strftime("%H:%M:%S")
+    timestamp = str(event.get("timestamp", ""))
+    return timestamp[11:19] if len(timestamp) >= 19 else timestamp
 
 
 def _trace_detail(trace_dir: Path, *, events: bool) -> None:
@@ -597,10 +1012,144 @@ def _trace_detail(trace_dir: Path, *, events: bool) -> None:
                 console.print(Pretty(event))
                 continue
             label = str(event.get("type", "event"))
-            node = str(event.get("node", ""))
-            status = str(event.get("task_status") or event.get("status") or "")
+            if label == "session":
+                console.print(
+                    f"[dim]session {event.get('id', '')} · v{event.get('version', '')}[/]"
+                )
+                continue
+            data = event.get("data") if isinstance(event.get("data"), dict) else event
+            node = str(data.get("node", ""))
+            status = str(data.get("task_status") or data.get("status") or "")
             detail = " · ".join(part for part in (node, status) if part)
-            console.print(f"[dim]{str(event.get('timestamp', ''))[11:19]}[/] [bold]{label}[/]{f' — {detail}' if detail else ''}")
+            console.print(
+                f"[dim]{_event_clock(event)}[/] [bold]{label}[/]{f' — {detail}' if detail else ''}"
+            )
+
+
+def _trace_path(workspace: Path, trace_id: str) -> Path:
+    return workspace.resolve() / ".tacoagent" / "traces" / trace_id
+
+
+@app.command("trace-fork")
+def trace_fork(
+    trace_id: Annotated[str, typer.Argument(help="Source trace ID to fork.")],
+    boundary: Annotated[
+        int | None,
+        typer.Option("--at", help="Inclusive last seq to copy; defaults to the full log."),
+    ] = None,
+    new_trace_id: Annotated[
+        str | None,
+        typer.Option("--new-id", help="New trace ID; generated when omitted."),
+    ] = None,
+    workspace: Annotated[Path, typer.Option("--workspace", "-w", help=WORKSPACE_HELP)] = Path("."),
+) -> None:
+    """Fork a trace's event log into a new session (inclusive seq prefix)."""
+    from uuid import uuid4
+
+    from tacoagent.core.run_log import RunLog
+
+    source_root = _trace_path(workspace, trace_id)
+    if not (source_root / "events.jsonl").is_file():
+        console.print(f"[bold red]Trace not found:[/] {trace_id}")
+        raise typer.Exit(code=1)
+    target_id = new_trace_id or f"trace-{uuid4().hex[:12]}"
+    if target_id == trace_id or (source_root.parent / target_id).exists():
+        console.print(f"[bold red]Target trace already exists:[/] {target_id}")
+        raise typer.Exit(code=1)
+    try:
+        child = RunLog(source_root, trace_id).fork(target_id, boundary_seq=boundary)
+    except ValueError as exc:
+        console.print(f"[bold red]Cannot fork:[/] {exc}")
+        raise typer.Exit(code=1) from exc
+    header = child.header() or {}
+    console.print(
+        f"[green]Forked[/] {trace_id} → {target_id} "
+        f"([dim]seed {header.get('seedLength', 0)} events[/])"
+    )
+    console.print(f"[dim]{child.path}[/]")
+
+
+def _reset_checkpoint_to_boundary(workspace: Path, trace_id: str, boundary: int) -> bool:
+    """Drop the stale snapshot so resume rebuilds from the truncated log."""
+    import json
+
+    path = workspace / ".tacoagent" / "checkpoints" / "checkpoint.json"
+    if not path.is_file():
+        return False
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    if str(payload.get("trace_id") or "") != trace_id:
+        return False
+    payload["resume_state"] = {}
+    payload["base_seq"] = boundary
+    payload["base_event_id"] = None if boundary <= 0 else f"evt-{boundary:06d}"
+    payload["rewind_boundary"] = boundary
+    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    return True
+
+
+def _mark_trace_rewound(root: Path, boundary: int) -> None:
+    import json
+    from datetime import datetime, timezone
+
+    path = root / "trace.json"
+    if not path.is_file():
+        return
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return
+    payload["status"] = "rewound"
+    payload["task_status"] = "rewound"
+    payload["rewind_boundary"] = boundary
+    payload["rewound_at"] = datetime.now(timezone.utc).isoformat()
+    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+@app.command("trace-rewind")
+def trace_rewind(
+    trace_id: Annotated[str, typer.Argument(help="Trace ID to rewind.")],
+    boundary: Annotated[int, typer.Option("--at", help="Inclusive seq to keep.")],
+    workspace: Annotated[Path, typer.Option("--workspace", "-w", help=WORKSPACE_HELP)] = Path("."),
+    backup: Annotated[
+        bool,
+        typer.Option("--backup/--no-backup", help="Keep a copy of the discarded suffix."),
+    ] = True,
+) -> None:
+    """Rewind a trace to an earlier boundary so it can continue from there."""
+    from tacoagent.core.checkpoint import rebuild_state_from_run_log
+    from tacoagent.core.run_log import RunLog
+
+    root = _trace_path(workspace, trace_id)
+    if not (root / "events.jsonl").is_file():
+        console.print(f"[bold red]Trace not found:[/] {trace_id}")
+        raise typer.Exit(code=1)
+    log = RunLog(root, trace_id)
+    try:
+        result = log.rewind(boundary, backup=backup)
+    except ValueError as exc:
+        console.print(f"[bold red]Cannot rewind:[/] {exc}")
+        raise typer.Exit(code=1) from exc
+    state = rebuild_state_from_run_log(
+        log, None, since_seq=-1, include_run_start=True
+    )
+    checkpoint_reset = _reset_checkpoint_to_boundary(
+        workspace.resolve(), trace_id, result["boundary_seq"]
+    )
+    _mark_trace_rewound(root, result["boundary_seq"])
+    console.print(
+        f"[green]Rewound[/] {trace_id} to seq {result['boundary_seq']} "
+        f"([dim]kept {result['kept_events']}, dropped {result['dropped_events']}[/])"
+    )
+    if result["backup"]:
+        console.print(f"[dim]backup: {result['backup']}[/]")
+    if checkpoint_reset:
+        console.print("[dim]checkpoint invalidated; resume will replay the truncated log[/]")
+    keys = ", ".join(sorted(key for key in state if key != "runtime"))
+    if keys:
+        console.print(f"[dim]rebuilt state:[/] {keys}")
 
 
 def main() -> None:

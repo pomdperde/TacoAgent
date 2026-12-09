@@ -27,6 +27,19 @@ tacoagent = "tacoagent.cli.app:main"
 [project.optional-dependencies]
 evaluation = ["deepeval>=4.1,<5", "langsmith>=0.3.13"]
 swebench = ["datasets>=2.14", "swebench"]
+multilang = [
+    "tree-sitter>=0.22",
+    "tree-sitter-javascript",
+    "tree-sitter-typescript",
+    "tree-sitter-java",
+    "tree-sitter-go",
+    "tree-sitter-rust",
+    "tree-sitter-c",
+    "tree-sitter-cpp",
+    "tree-sitter-c-sharp",
+    "tree-sitter-ruby",
+    "tree-sitter-php",
+]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/tacoagent"]

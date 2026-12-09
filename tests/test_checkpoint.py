@@ -10,6 +10,7 @@ from langchain_core.messages import HumanMessage
 
 from tacoagent.core.checkpoint import (
     CheckpointManager,
+    apply_update,
     build_recovery_markdown,
     merge_checkpoint_update,
     normalize_checkpoint_mode,
@@ -31,6 +32,24 @@ class CheckpointTests(unittest.TestCase):
 
         self.assertEqual([message.content for message in merged["messages"]], ["updated", "second"])
         self.assertEqual(merged["attempts"], 1)
+
+    def test_unlisted_fields_replace_instead_of_merging(self) -> None:
+        merged = apply_update(
+            {"todos": [{"id": "1"}], "patch_status": {"ok": True, "files": ["a.py"]}},
+            {"todos": [{"id": "2"}], "patch_status": {"ok": False}},
+        )
+
+        self.assertEqual(merged["todos"], [{"id": "2"}])
+        self.assertEqual(merged["patch_status"], {"ok": False})
+
+    def test_apply_update_shares_reducer_registry_with_legacy_name(self) -> None:
+        state = {"messages": [HumanMessage(content="first", id="message-1")]}
+        update = {"messages": [HumanMessage(content="updated", id="message-1")]}
+
+        self.assertEqual(
+            [message.content for message in apply_update(state, update)["messages"]],
+            [message.content for message in merge_checkpoint_update(state, update)["messages"]],
+        )
 
     def test_normalizes_checkpoint_modes(self) -> None:
         self.assertEqual(normalize_checkpoint_mode(None), "light")
@@ -109,7 +128,7 @@ class CheckpointTests(unittest.TestCase):
             self.assertEqual(inputs["task"], "resume task")
             self.assertEqual(inputs["attempts"], 2)
             self.assertEqual(inputs["messages"][0].content, "continue")
-            self.assertIs(inputs["runtime"], runtime)
+            self.assertNotIn("runtime", inputs)
             self.assertTrue(event["workspace_restored"])
 
     def test_state_only_checkpoint_skips_workspace_snapshot(self) -> None:

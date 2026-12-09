@@ -53,6 +53,29 @@ class TraceTests(unittest.TestCase):
             self.assertTrue((trace.root / "trace.json").is_file())
             self.assertIn("## Timeline", (trace.root / "timeline.md").read_text(encoding="utf-8"))
 
+    def test_recorder_keeps_only_bounded_windows_in_memory(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            runtime = RuntimeState(directory, trace_id="trace-bounded")
+            trace = TraceRecorder(runtime, task="bounded task")
+            trace.start({"task": "bounded task", "workflow": "test"})
+            for index in range(200):
+                trace.record_custom_event(
+                    {"type": "node_output", "node": "actor", "output": "x" * 1000}
+                )
+            payload = trace.end(status="completed", latest_node="final", final_state={})
+
+            self.assertEqual(payload["event_count"], 203)
+            self.assertEqual(len(payload["timeline_head"]), 20)
+            self.assertEqual(len(payload["timeline_tail"]), 80)
+            self.assertEqual(payload["timeline_omitted"], 103)
+            self.assertLessEqual(len(trace._head) + len(trace._tail), 100)
+            events = [
+                json.loads(line)
+                for line in (trace.root / "events.jsonl").read_text(encoding="utf-8").splitlines()
+            ]
+            self.assertEqual(len(events), 204)
+            self.assertEqual(events[0]["type"], "session")
+
     def test_trace_off_mode_writes_nothing(self) -> None:
         self.assertEqual(normalize_trace_mode("invalid"), "on")
         with tempfile.TemporaryDirectory() as directory:
@@ -74,9 +97,11 @@ class TraceTests(unittest.TestCase):
             json.loads(line)
             for line in (roots[0] / "events.jsonl").read_text(encoding="utf-8").splitlines()
         ]
-        node_outputs = [event for event in events if event.get("type") == "node_output"]
+        node_outputs = [event for event in events if event.get("type") == "step/end"]
         self.assertTrue(node_outputs)
+        self.assertEqual(events[0]["type"], "session")
         for event in node_outputs:
+            data = event["data"]
             for key in (
                 "started_at",
                 "ended_at",
@@ -86,8 +111,8 @@ class TraceTests(unittest.TestCase):
                 "return_result",
                 "task_status",
             ):
-                self.assertIn(key, event)
-            self.assertEqual(event["task_status"], "completed")
+                self.assertIn(key, data)
+            self.assertEqual(data["task_status"], "completed")
 
     def test_single_agent_workflow_trace(self) -> None:
         with tempfile.TemporaryDirectory() as directory, (

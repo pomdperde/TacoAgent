@@ -122,10 +122,13 @@ class ReactAgentTests(unittest.TestCase):
             json.loads(line)
             for line in log_text.splitlines()
         ]
-        self.assertEqual(records[0]["workflow"], "react")
-        self.assertEqual(records[0]["type"], "run_start")
-        self.assertTrue(any(record["type"] == "memory_snapshot" for record in records))
-        self.assertTrue(all(record.get("timestamp") for record in records))
+        self.assertEqual(records[0]["type"], "session")
+        run_start = next(record for record in records if record["type"] == "turn/start")
+        self.assertEqual(run_start["data"]["workflow"], "react")
+        self.assertTrue(any(record["type"] == "context/memory" for record in records))
+        self.assertTrue(
+            all(record.get("time") for record in records if record["type"] != "session")
+        )
 
 
 if __name__ == "__main__":

@@ -15,13 +15,46 @@
 - [Verifier reliability improvements (2026-08-30)](docs/VERIFIER_IMPROVEMENTS_2026-08-30.md)
 - [10-case SWE-bench verifier-v2 experiment (2026-08-30)](docs/SWE_BENCH_SINGLE_AGENT_VERIFIER_V2_10_CASES_2026-08-30.md)
 
+## 本地代码助手（快速开始）
+
+TacoAgent 现在可以直接当作本地代码助手使用：默认工作区就是你当前所在的目录。
+
+```bash
+python -m pip install -e .
+cp .env.example .env          # 填入 TACO_API_KEY（或 OPENAI_API_KEY）
+cd /path/to/your/project      # 进入要修改的项目
+taco                          # 直接进入交互式助手
+```
+
+会话内常用命令：
+
+| 命令 | 作用 |
+|---|---|
+| `/help` | 查看全部命令 |
+| `/mode multi-agent\|single-agent\|react` | 切换工作流（默认 multi-agent） |
+| `/files` | 列出当前工作区文件 |
+| `/diff` | 查看未提交的改动 |
+| `/undo [id]` | 撤销最近一次（或指定）文件改动 |
+| `/model` | 查看当前模型与接口配置 |
+| `/approve on\|off` | 本会话内自动放行高风险命令 |
+| `/clear` | 归档当前会话并开始新会话 |
+| `/exit` | 退出 |
+
+也支持单次执行：`taco run "把 utils.py 里的重复逻辑抽成函数"`。模型输出按 token 实时流式渲染（Actor 与 react 模式），工具调用、验证结果在流结束后单行汇总；provider 不支持流式或调用失败时会自动回退到普通调用。高风险命令（安装依赖、网络下载、启动服务等）默认需要确认；交互式 `taco run` 会询问，`chat` 中默认跳过，可用 `/approve on` 放行，或 `taco run --approve` 直接允许。
+
+模型接口兼容 OpenAI 协议：`TACO_MODEL` + `TACO_BASE_URL` 即可接入 DeepSeek 或本地 vLLM/Ollama 等；旧的 `OPENAI_*` 变量仍然有效。所有写入都会记录到 `.tacoagent/undo/`，可用 `/undo` 或 `taco rollback` 回滚。
+
 TacoAgent is a compact starter project for building terminal agents with Typer
 and Rich. It includes a workspace-scoped agent, one-shot task execution,
 interactive chat, and a small test suite.
 
-Normal tasks use the `single-agent` graph workflow by default. The CLI can also
-select `multi-agent` or the lightweight `react` tool loop, and streams node,
-tool, verification, and final-answer events while the selected workflow runs.
+Normal tasks now use the `multi-agent` collaboration workflow by default: a
+supervisor/planner agent writes the todo plan and delegates focused work through
+tool handoffs to a `searchAgent` (web/document research) and a `codeAgent`
+(workspace implementation), then a `verifier` checks the result and loops back
+for fixes. Handoffs, specialist output, and verification are streamed as
+events. The CLI can still select the single-context `single-agent` graph or the
+lightweight `react` tool loop with `/mode` or `--mode`.
 
 ## Install
 
@@ -48,8 +81,9 @@ Every registered invocation is audited as `tool_started`, `tool_succeeded`, or
 `tool_failed`. The default agent writes JSON Lines records to
 `.tacoagent/tool_calls.jsonl` inside its workspace.
 
-The CLI uses `./workspace` by default. Every file path must be relative and is
-resolved by `WorkspaceSandbox`; absolute paths and `..` escapes are rejected.
+The CLI uses the current directory by default (pass `--workspace/-w` to point at
+another project). Every file path must be relative and is resolved by
+`WorkspaceSandbox`; absolute paths and `..` escapes are rejected.
 
 Use `/read <relative-path>` in chat or as a task to read a UTF-8 file. The read
 tool also rejects symbolic links whose resolved targets leave the workspace.
@@ -70,7 +104,9 @@ directory. `CommandRunTool` defaults to 30 seconds and rejects timeouts above
 Use `build_structured_tools(workspace)` (or `create_tools`) to obtain a list of
 LangChain `StructuredTool` instances ready for `model.bind_tools(...)`.
 
-Copy `.env.example` to `.env`, set `OPENAI_API_KEY`, and call
-`tacoagent.create_model()`. The factory loads `.env` with `python-dotenv` and
-returns `langchain_openai.ChatOpenAI`; `OPENAI_MODEL` defaults to `gpt-4o-mini`.
+Copy `.env.example` to `.env`, set `TACO_API_KEY` (or the legacy
+`OPENAI_API_KEY`), and call `tacoagent.create_model()`. The factory loads `.env`
+with `python-dotenv` and returns `langchain_openai.ChatOpenAI`; `TACO_MODEL`
+defaults to `gpt-4o-mini`, and `TACO_BASE_URL` selects an OpenAI-compatible
+endpoint.
 # TacoAgent

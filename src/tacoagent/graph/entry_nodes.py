@@ -6,6 +6,7 @@ from typing import Any
 from langchain_core.messages import HumanMessage, SystemMessage
 
 from tacoagent.core.model import create_model
+from tacoagent.graph.node_utils import stream_model, stream_writer
 from tacoagent.graph.state import TacoGraphState
 from tacoagent.prompt.entry_prompt import CHAT_RESPONDER_PROMPT, INTENT_ROUTER_PROMPT
 
@@ -83,15 +84,18 @@ def intent_router_node(state: TacoGraphState) -> dict[str, Any]:
 
 
 def chat_responder_node(state: TacoGraphState) -> dict[str, Any]:
-    """Answer conversational input directly without binding or invoking tools."""
+    """Answer conversational input directly, streaming tokens as they arrive."""
     try:
-        response = create_model().invoke(
+        response = stream_model(
+            create_model(stream_usage=True),
             [
                 SystemMessage(content=CHAT_RESPONDER_PROMPT),
                 HumanMessage(content=_entry_input(state)),
-            ]
+            ],
+            stream_writer(),
+            node="chat_responder",
         )
-        answer = _content_text(response.content).strip()
+        answer = _content_text(getattr(response, "content", "")).strip()
     except Exception as exc:
         answer = f"暂时无法生成聊天回复（{type(exc).__name__}）。"
     return {"chat_response": answer, "final_answer": answer}

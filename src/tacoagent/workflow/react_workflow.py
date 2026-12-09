@@ -8,29 +8,25 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 
 from tacoagent.core.react import stream_agent_events
-from tacoagent.core.runtime import RuntimeState
-from tacoagent.core.checkpoint import CheckpointManager, merge_checkpoint_update
+from tacoagent.core.runtime import require_runtime
 from tacoagent.core.trace import trace_now
-from tacoagent.core.trace import WorkflowEventRecorder
-from tacoagent.memory import build_layered_memory, format_layered_memory_for_prompt, memory_event
+from tacoagent.memory import MemoryService, format_layered_memory_for_prompt
 from tacoagent.graph.state import TacoGraphState
 from tacoagent.graph.entry_nodes import chat_responder_node, intent_route_fn, intent_router_node
 from tacoagent.graph.patch_status import inspect_workspace_patch
+from tacoagent.workflow.driver import prepare_workflow_run, stream_graph_workflow
 from tacoagent.workflow.single_agent_workflow import _observed_node
 
 
 def react_node(state: TacoGraphState) -> dict[str, Any]:
-    runtime = state.get("runtime")
-    if runtime is None:
-        raise ValueError("Graph state is missing runtime")
+    runtime = require_runtime(state)
     try:
         from langgraph.config import get_stream_writer
 
         writer = get_stream_writer()
     except Exception:
         writer = lambda _event: None
-    memory = build_layered_memory(state, node="react")
-    writer(memory_event(memory, node="react"))
+    memory = MemoryService.from_state(state).emit(writer, node="react")
     started_at, started = trace_now(), perf_counter()
     instruction = state.get("task", "")
     writer({"type": "node_start", "node": "react", "started_at": started_at, "task_goal": instruction, "input_instruction": instruction, "task_status": "running"})
@@ -39,7 +35,7 @@ def react_node(state: TacoGraphState) -> dict[str, Any]:
         for event in stream_agent_events(
             instruction,
             workspace=runtime.workspace,
-            max_loops=int(state.get("react_max_loops", 10)),
+            max_loops=int(state.get("react_max_loops", 15)),
             memory_context=format_layered_memory_for_prompt(memory),
         ):
             if event["type"] == "final_answer":
@@ -80,70 +76,60 @@ def build_react_workflow() -> CompiledStateGraph:
     return graph.compile()
 
 
+def _translate_event(node: str, update: dict[str, Any]) -> dict[str, Any]:
+    if node == "intent_router":
+        return {"type": "intent_route", **update}
+    if node in {"chat_responder", "react"}:
+        return {
+            "type": "final_answer",
+            "content": update.get("final_answer", ""),
+            "token_usage": update.get("react_token_usage", {}),
+            "streamed": node == "chat_responder",
+        }
+    return {"type": "node_update", "node": node, "update": update}
+
+
 def stream_react_workflow_events(
     task: str,
     *,
     workspace: str | Path,
-    max_loops: int = 10,
+    max_loops: int = 15,
     session_context: str = "",
     session_id: str = "",
     session_turn: int = 0,
     force_workflow: bool = False,
+    approval_mode: str = "inline",
+    approval_handler: Any = None,
 ) -> Iterator[dict[str, Any]]:
     task = task.strip()
     if not task:
         raise ValueError("Task must not be empty")
     if max_loops <= 0:
         raise ValueError("max_loops must be greater than zero")
-    runtime = RuntimeState(workspace)
-    recorder = WorkflowEventRecorder(runtime, task=task)
-    checkpoint = CheckpointManager(runtime, task=task)
-    recorder.start("react", task)
+    runtime, recorder, checkpoint = prepare_workflow_run(
+        workspace,
+        task,
+        approval_mode=approval_mode,
+        approval_handler=approval_handler,
+    )
     inputs: TacoGraphState = {
         "task": task,
-        "runtime": runtime,
         "react_max_loops": max_loops,
         "session_context": session_context,
         "session_id": session_id,
         "session_turn": session_turn,
         "force_workflow": force_workflow,
     }
-    checkpoint_state: dict[str, Any] = dict(inputs)
-    for mode, event in build_react_workflow().stream(inputs, stream_mode=["updates", "custom"]):
-        if mode == "custom":
-            recorder.record("react", event)
-            yield event
-            continue
-        if not isinstance(event, dict):
-            continue
-        for node, raw_update in event.items():
-            update = raw_update if isinstance(raw_update, dict) else {}
-            checkpoint_state = merge_checkpoint_update(checkpoint_state, update)
-            recorder.record_graph_update({node: update})
-            checkpoint_status = (
-                "completed" if node in {"chat_responder", "react"} else "running"
-            )
-            checkpoint_event = checkpoint.save(
-                checkpoint_state,
-                status=checkpoint_status,
-                latest_node=node,
-                event={"type": "graph_update", "node": node, "update": update},
-                snapshot_workspace=checkpoint_status != "running",
-            )
-            if checkpoint_event is not None:
-                recorder.record("react", checkpoint_event)
-                yield checkpoint_event
-            if node == "intent_router":
-                output = {"type": "intent_route", **update}
-            elif node in {"chat_responder", "react"}:
-                output = {
-                    "type": "final_answer",
-                    "content": update.get("final_answer", ""),
-                    "token_usage": update.get("react_token_usage", {}),
-                }
-            else:
-                output = {"type": "node_update", "node": node, "update": update}
-            recorder.record("react", output)
-            if output["type"] == "final_answer":
-                recorder.end(status="completed", result=output.get("content", ""))
-            yield output
+    yield from stream_graph_workflow(
+        task=task,
+        workflow="react",
+        record_scope="react",
+        runtime=runtime,
+        inputs=inputs,
+        recorder=recorder,
+        checkpoint=checkpoint,
+        graph=build_react_workflow(),
+        translate=_translate_event,
+        completed_nodes={"chat_responder", "react"},
+        stream_version=None,
+    )

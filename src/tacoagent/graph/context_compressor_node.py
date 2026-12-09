@@ -10,9 +10,11 @@ from langgraph.graph.message import REMOVE_ALL_MESSAGES
 
 from tacoagent.core.model import create_model
 from tacoagent.graph.context_monitor_node import estimate_message_tokens, message_content_text
+from tacoagent.graph.elision import elide_tool_messages
+from tacoagent.graph.handoff_gate import build_handoff_session_snapshot
 from tacoagent.graph.node_utils import json_object, model_usage_event, stream_writer
 from tacoagent.graph.state import TacoGraphState
-from tacoagent.memory import _short_text, _trim_handoffs, build_layered_memory, memory_event
+from tacoagent.memory import MemoryService, _short_text, _trim_handoffs
 from tacoagent.prompt.context_compression_prompt import CONTEXT_COMPRESSION_PROMPT
 
 
@@ -90,13 +92,43 @@ def _append_compaction_entry(runtime: Any, entry: dict[str, Any]) -> None:
 
 
 def context_compressor_node(state: TacoGraphState) -> dict[str, Any]:
-    runtime = state.get("runtime")
-    if runtime is None:
-        raise ValueError("Graph state is missing runtime")
-    memory = build_layered_memory(state, node="context_compressor")
-    stream_writer()(memory_event(memory, node="context_compressor"))
+    from tacoagent.core.runtime import require_runtime
+
+    runtime = require_runtime(state)
+    memory = MemoryService.from_state(state).emit(
+        stream_writer(), node="context_compressor"
+    )
     messages = list(state.get("messages", []))
     keep_recent_tokens = max(0, int(state.get("context_keep_recent_tokens", 20_000)))
+    hard_threshold = int(state.get("context_hard_threshold", state.get("context_compression_threshold", 0)))
+
+    # ---- T4 stage 1: rule-based elision (zero LLM cost) ----
+    elision_result = elide_tool_messages(messages)
+    if elision_result.elided_count > 0:
+        messages = elision_result.messages
+    post_elision_tokens = sum(estimate_message_tokens(m) for m in messages)
+
+    # If elision alone brought us under the hard threshold, skip LLM summarization.
+    if hard_threshold and post_elision_tokens <= hard_threshold:
+        elision_event = {
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "node": "context_compressor",
+            "reason": "elision_only",
+            "before_tokens": int(state.get("context_token_count", 0)),
+            "after_tokens": post_elision_tokens,
+            "elided_count": elision_result.elided_count,
+            "saved_chars": elision_result.saved_chars,
+        }
+        stream_writer()({"type": "context_elision", **elision_event})
+        return {
+            "messages": [RemoveMessage(id=REMOVE_ALL_MESSAGES), *messages],
+            "context_token_count": post_elision_tokens,
+            "context_should_compress": False,
+            "context_should_elide": False,
+            "compression_events": list(state.get("compression_events", [])) + [elision_event],
+        }
+
+    # ---- T4 stage 2: LLM summarization (last resort) ----
     messages_to_summarize, turn_prefix, retained_tail, cut_index, split_turn = (
         _select_compaction_segments(messages, keep_recent_tokens)
     )
@@ -130,6 +162,7 @@ def context_compressor_node(state: TacoGraphState) -> dict[str, Any]:
         stream_writer()({"type": "context_compression_failed", **failure})
         return {
             "context_should_compress": False,
+            "context_should_elide": False,
             "compression_events": list(state.get("compression_events", [])) + [failure],
             "context_summary": previous_summary,
         }
@@ -142,9 +175,15 @@ def context_compressor_node(state: TacoGraphState) -> dict[str, Any]:
         new_token_count = estimate_message_tokens(summary_message) + sum(
             estimate_message_tokens(message) for message in retained_tail
         )
-    runtime.sandbox.resolve("HISTORY_SUMMARY.md").write_text(
-        f"# History Summary\n\n{summary}\n", encoding="utf-8"
-    )
+    # 压缩即新的 session 边界：把已有 handoff 历史压成 snapshot 持久化，
+    # 供后续 scope 的 prior_handoff_summaries 使用；没有 handoff 时沿用旧 snapshot。
+    handoff_snapshot = build_handoff_session_snapshot(state)
+    if not handoff_snapshot:
+        handoff_snapshot = str(state.get("handoff_session_snapshot", "") or "")
+    history_text = f"# History Summary\n\n{summary}\n"
+    if handoff_snapshot:
+        history_text += f"\n## Handoff Session Snapshot\n\n{handoff_snapshot}\n"
+    runtime.sandbox.resolve("HISTORY_SUMMARY.md").write_text(history_text, encoding="utf-8")
     handoffs = [
         {
             key: _short_text(value, 800) if isinstance(value, str) else value
@@ -169,6 +208,9 @@ def context_compressor_node(state: TacoGraphState) -> dict[str, Any]:
         "retained_messages": len(retained_tail),
         "split_turn": split_turn,
         "file_operations": _file_operations(compacted_messages),
+        # 压缩同时作为 session 边界：记录重置前的 handoff 累计，方便回溯
+        "handoff_accum_reset": dict(state.get("handoff_cost_accum") or {}),
+        "handoff_snapshot_chars": len(handoff_snapshot),
     }
     _append_compaction_entry(runtime, {
         **event,
@@ -181,6 +223,7 @@ def context_compressor_node(state: TacoGraphState) -> dict[str, Any]:
         "context_summary": summary,
         "context_token_count": new_token_count,
         "context_should_compress": False,
+        "context_should_elide": False,
         "research_notes": _short_text(state.get("research_notes", ""), 1600),
         "agent_handoffs": handoffs,
         "plan_summary": _short_text(state.get("plan_summary", ""), 1400),
@@ -189,6 +232,9 @@ def context_compressor_node(state: TacoGraphState) -> dict[str, Any]:
         "last_error": _short_text(state.get("last_error", ""), 1400),
         "verification_results": verification_results,
         "history_summary": summary,
+        # 压缩后的 session 边界：handoff 累计归零，snapshot 继续承接后续 scope
+        "handoff_cost_accum": {"tokens": 0, "turns": 0},
+        "handoff_session_snapshot": handoff_snapshot,
         "compression_events": list(state.get("compression_events", [])) + [event],
     }
 

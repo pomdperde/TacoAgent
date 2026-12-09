@@ -1,9 +1,9 @@
-"""Async user-input channel for mid-run steering.
+"""FIFO message queue for multi-turn user input.
 
-A single daemon thread owns stdin and forwards lines into a queue. The REPL
-consumes the queue between turns; graph nodes (actor / supervisor) poll it at
-round boundaries so a requirement typed while the agent runs is injected at the
-next step boundary instead of being lost or racing the prompt.
+A single daemon thread owns stdin and forwards each non-empty line into the
+queue. The REPL drains the queue between turns, so messages typed while the
+agent is still running are kept in order and executed as separate turns once
+the current turn ends.
 """
 
 from __future__ import annotations
@@ -20,11 +20,21 @@ class UserChannel:
     def __init__(self) -> None:
         self._queue: queue.Queue[Any] = queue.Queue()
         self._closed = False
+        self._pending = 0
+        self._lock = threading.Lock()
 
     def put(self, text: str) -> None:
         text = text.strip()
         if text:
-            self._queue.put(text)
+            with self._lock:
+                self._queue.put(text)
+                self._pending += 1
+
+    @property
+    def pending(self) -> int:
+        """Number of queued messages that have not been consumed yet."""
+        with self._lock:
+            return self._pending
 
     def try_get(self) -> str | None:
         """Non-blocking pop used by graph nodes at round boundaries."""
@@ -53,6 +63,8 @@ class UserChannel:
         if item is _CLOSED:
             self._closed = True
             return None
+        with self._lock:
+            self._pending = max(0, self._pending - 1)
         return str(item)
 
     def start_stdin_reader(self, stream: TextIO | None = None) -> threading.Thread:

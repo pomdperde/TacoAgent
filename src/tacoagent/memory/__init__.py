@@ -31,4 +31,6 @@ from .memory import (
     search_mem0_task_memories,
 )
 
+from .service import MemoryService
+
 __all__ = [name for name in globals() if not name.startswith("_")]

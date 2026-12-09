@@ -6,7 +6,7 @@ from time import perf_counter
 from typing import Any, Iterator
 
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
-from tacoagent.core.model import create_model
+from tacoagent.core.model import create_model, iter_model_stream
 from tacoagent.core.workspace import WorkspaceSandbox
 from tacoagent.prompt.graph_prompt import ACTOR_PROMPT
 from tacoagent.tools import build_structured_tools
@@ -42,7 +42,7 @@ def _token_usage(response: AIMessage) -> dict[str, int]:
 
 
 def stream_agent_events(
-    task: str, *, workspace: str | Path, max_loops: int = 10, memory_context: str = ""
+    task: str, *, workspace: str | Path, max_loops: int = 15, memory_context: str = ""
 ) -> Iterator[dict[str, Any]]:
     """Run the legacy standalone ReAct loop and stream observable events."""
     task = task.strip()
@@ -54,7 +54,7 @@ def stream_agent_events(
     sandbox = WorkspaceSandbox(workspace)
     tools = build_structured_tools(sandbox, task_name=task)
     tools_by_name = {tool.name: tool for tool in tools}
-    agent = create_model().bind_tools(tools)
+    agent = create_model(stream_usage=True).bind_tools(tools)
     user_content = task
     if memory_context:
         user_content += f"\n\nLayered memory:\n{memory_context}"
@@ -63,7 +63,14 @@ def stream_agent_events(
     total_usage = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
 
     for _ in range(max_loops):
-        response = agent.invoke(messages)
+        response = None
+        for kind, value in iter_model_stream(agent, messages):
+            if kind == "delta":
+                yield {"type": "ai_delta", "node": "react", "delta": value}
+            else:
+                response = value
+        if response is None:
+            raise RuntimeError("Model returned no response")
         messages.append(response)
         last_ai_content = _content_text(response.content)
         usage = _token_usage(response)

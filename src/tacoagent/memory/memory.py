@@ -251,6 +251,7 @@ def generate_task_summary(
     route: str = "workflow",
     session_id: str = "",
     session_turn: int = 0,
+    event_count: int | None = None,
 ) -> dict[str, Any]:
     plan_summary, last_error = "", ""
     todos: list[dict[str, str]] = []
@@ -258,11 +259,11 @@ def generate_task_summary(
     files: list[str] = []
     checks: list[dict[str, Any]] = []
     passed: bool | None = None
-    event_count = 0
+    counted = 0
     for event in events:
         if not isinstance(event, dict):
             continue
-        event_count += 1
+        counted += 1
         kind = event.get("type")
         if kind == "plan_snapshot":
             plan_summary = _short(event.get("plan_summary", ""), 1200)
@@ -312,7 +313,7 @@ def generate_task_summary(
         "important_files": _unique(files),
         "verification_checks": checks,
         "last_error": last_error,
-        "event_count": event_count,
+        "event_count": int(event_count) if event_count is not None else counted,
     }
 
 
@@ -969,9 +970,9 @@ def recall_external_memory_index(
 
 
 def build_layered_memory(state: TacoGraphState, *, node: str = "graph") -> LayeredMemory:
-    runtime = state.get("runtime")
-    if runtime is None:
-        raise ValueError("Graph state is missing runtime")
+    from tacoagent.core.runtime import require_runtime
+
+    runtime = require_runtime(state)
     profile = MEMORY_NODE_PROFILES.get(node, DEFAULT_MEMORY_PROFILE)
     if state.get("memory_profile_mode") == "legacy-uniform":
         profile = {

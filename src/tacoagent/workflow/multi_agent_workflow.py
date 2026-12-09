@@ -7,9 +7,7 @@ from langchain_core.messages import HumanMessage
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 
-from tacoagent.core.runtime import RuntimeState
-from tacoagent.core.checkpoint import CheckpointManager, merge_checkpoint_update
-from tacoagent.core.trace import WorkflowEventRecorder
+from tacoagent.workflow.driver import prepare_workflow_run, stream_graph_workflow
 from tacoagent.workflow.single_agent_workflow import _observed_node
 from tacoagent.graph.context_compressor_node import context_compressor_node, context_compressor_route
 from tacoagent.graph.context_monitor_node import context_monitor_node, context_monitor_route
@@ -17,9 +15,7 @@ from tacoagent.graph.final_node import final_node
 from tacoagent.graph.verifier_node import verifier_node, verifier_route
 from tacoagent.graph.multi_agent_supervisor_node import multi_agent_supervisor_node
 from tacoagent.graph.state import TacoGraphState
-from tacoagent.workflow.graph_failure import (
-    WorkflowExecutionError, handle_node_error, workflow_failure_node,
-)
+from tacoagent.workflow.graph_failure import handle_node_error, workflow_failure_node
 from tacoagent.graph.entry_nodes import chat_responder_node, intent_route_fn, intent_router_node
 
 
@@ -70,6 +66,33 @@ def build_multi_agent_workflow() -> CompiledStateGraph:
     return graph.compile()
 
 
+def _translate_event(node: str, payload: dict[str, Any]) -> dict[str, Any]:
+    if node == "intent_router":
+        return {"type": "intent_route", **payload}
+    if node == "chat_responder":
+        return {
+            "type": "final_answer",
+            "content": payload.get("final_answer", ""),
+            "streamed": True,
+        }
+    if node == "multi_agent_supervisor":
+        return {"type": "plan_snapshot", **payload}
+    if node == "verifier":
+        return {
+            "type": "verifier_result",
+            "passed": bool(payload.get("passed", False)),
+            "attempts": payload.get("attempts", 0),
+            "checks": payload.get("verification_checks", []),
+            "results": payload.get("verification_results", []),
+            "last_error": payload.get("last_error", ""),
+        }
+    if node == "final":
+        return {"type": "final_answer", "content": payload.get("final_answer", "")}
+    if node in {"context_monitor", "context_compressor"}:
+        return {"type": "context_update", "node": node, **payload}
+    return {"type": "node_update", "node": node, "update": payload}
+
+
 def stream_multi_agent_workflow_events(
     task: str,
     *,
@@ -81,19 +104,22 @@ def stream_multi_agent_workflow_events(
     force_workflow: bool = False,
     disable_web_search: bool = False,
     user_channel: Any = None,
+    approval_mode: str = "inline",
+    approval_handler: Any = None,
 ) -> Iterator[dict[str, Any]]:
     task = task.strip()
     if not task:
         raise ValueError("Task must not be empty")
     if max_attempts <= 0:
         raise ValueError("max_attempts must be greater than zero")
-    runtime = RuntimeState(workspace)
-    recorder = WorkflowEventRecorder(runtime, task=task)
-    checkpoint = CheckpointManager(runtime, task=task)
-    recorder.start("multi-agent", task)
+    runtime, recorder, checkpoint = prepare_workflow_run(
+        workspace,
+        task,
+        approval_mode=approval_mode,
+        approval_handler=approval_handler,
+    )
     inputs: TacoGraphState = {
         "task": task,
-        "runtime": runtime,
         "messages": [HumanMessage(content=task)],
         "attempts": 0,
         "max_attempts": max_attempts,
@@ -106,62 +132,16 @@ def stream_multi_agent_workflow_events(
         "actor_convergence_limit": 4,
         "user_channel": user_channel,
     }
-    checkpoint_state: dict[str, Any] = dict(inputs)
-    for part in build_multi_agent_workflow().stream(
-        inputs, stream_mode=["updates", "custom"], version="v2"
-    ):
-        mode, event = part["type"], part["data"]
-        if mode == "custom":
-            recorder.record("multi-agent", event)
-            yield event
-            continue
-        for node, update in event.items():
-            payload = update if isinstance(update, dict) else {}
-            checkpoint_state = merge_checkpoint_update(checkpoint_state, payload)
-            recorder.record_graph_update({node: payload})
-            checkpoint_status = (
-                "failed" if node == "workflow_failure"
-                else "completed" if node in {"chat_responder", "final"}
-                else "running"
-            )
-            checkpoint_event = checkpoint.save(
-                checkpoint_state,
-                status=checkpoint_status,
-                latest_node=node,
-                event={"type": "graph_update", "node": node, "update": payload},
-                snapshot_workspace=checkpoint_status != "running",
-            )
-            if checkpoint_event is not None:
-                recorder.record("multi-agent", checkpoint_event)
-                yield checkpoint_event
-            if node == "workflow_failure":
-                failure = {"type": "workflow_error", **payload["workflow_error"]}
-                recorder.record("multi-agent", failure)
-                recorder.end(status="failed", result=payload)
-                yield failure
-                raise WorkflowExecutionError(payload["final_answer"])
-            if node == "intent_router":
-                output = {"type": "intent_route", **payload}
-            elif node == "chat_responder":
-                output = {"type": "final_answer", "content": payload.get("final_answer", "")}
-            elif node == "multi_agent_supervisor":
-                output = {"type": "plan_snapshot", **payload}
-            elif node == "verifier":
-                output = {
-                    "type": "verifier_result",
-                    "passed": bool(payload.get("passed", False)),
-                    "attempts": payload.get("attempts", 0),
-                    "checks": payload.get("verification_checks", []),
-                    "results": payload.get("verification_results", []),
-                    "last_error": payload.get("last_error", ""),
-                }
-            elif node == "final":
-                output = {"type": "final_answer", "content": payload.get("final_answer", "")}
-            elif node in {"context_monitor", "context_compressor"}:
-                output = {"type": "context_update", "node": node, **payload}
-            else:
-                output = {"type": "node_update", "node": node, "update": payload}
-            recorder.record("multi-agent", output)
-            if output["type"] == "final_answer":
-                recorder.end(status="completed", result=output.get("content", ""))
-            yield output
+    yield from stream_graph_workflow(
+        task=task,
+        workflow="multi-agent",
+        record_scope="multi-agent",
+        runtime=runtime,
+        inputs=inputs,
+        recorder=recorder,
+        checkpoint=checkpoint,
+        graph=build_multi_agent_workflow(),
+        translate=_translate_event,
+        completed_nodes={"chat_responder", "final"},
+        failure_node="workflow_failure",
+    )

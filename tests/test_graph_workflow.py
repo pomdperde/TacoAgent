@@ -6,7 +6,51 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from tacoagent.core.runtime import current_runtime
+from tacoagent.workflow.driver import prepare_workflow_run, stream_graph_workflow
 from tacoagent.workflow.single_agent_workflow import build_workflow, stream_workflow_events
+
+
+class WorkflowDriverRuntimeTests(unittest.TestCase):
+    def test_runtime_is_bound_without_being_stored_in_state(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            task = "runtime injection"
+            runtime, recorder, checkpoint = prepare_workflow_run(
+                directory, task, checkpoint_mode="off"
+            )
+            seen: dict[str, object] = {}
+
+            class FakeGraph:
+                def stream(self, inputs, **_kwargs):
+                    seen["inputs"] = dict(inputs)
+                    seen["runtime"] = current_runtime()
+                    yield {
+                        "type": "updates",
+                        "data": {"chat_responder": {"final_answer": "done"}},
+                    }
+
+            events = list(
+                stream_graph_workflow(
+                    task=task,
+                    workflow="single-agent",
+                    record_scope="graph",
+                    runtime=runtime,
+                    inputs={"task": task, "runtime": runtime},
+                    recorder=recorder,
+                    checkpoint=checkpoint,
+                    graph=FakeGraph(),
+                    translate=lambda node, payload: {
+                        "type": "final_answer",
+                        "content": payload.get("final_answer", ""),
+                    },
+                    completed_nodes={"chat_responder"},
+                )
+            )
+
+        self.assertNotIn("runtime", seen["inputs"])
+        self.assertIs(seen["runtime"], runtime)
+        self.assertTrue(any(event.get("type") == "final_answer" for event in events))
+        self.assertIsNone(current_runtime())
 
 
 class GraphWorkflowTests(unittest.TestCase):
@@ -169,11 +213,13 @@ class GraphWorkflowTests(unittest.TestCase):
         self.assertEqual(checkpoint["resume_state"]["attempts"], 1)
         self.assertTrue(checkpoint["resume_state"]["passed"])
         records = [json.loads(line) for line in log_text.splitlines()]
-        self.assertEqual(records[0]["workflow"], "single-agent")
-        node_records = [record for record in records if record.get("type") == "node_output"]
-        self.assertTrue(all(record["workflow"] == "graph" for record in node_records))
+        self.assertEqual(records[0]["type"], "session")
+        run_start = next(record for record in records if record["type"] == "turn/start")
+        self.assertEqual(run_start["data"]["workflow"], "single-agent")
+        node_records = [record for record in records if record.get("type") == "step/end"]
+        self.assertTrue(all(record["data"]["workflow"] == "graph" for record in node_records))
         self.assertEqual(
-            [record["node"] for record in records if record["type"] == "node_output"],
+            [record["data"]["node"] for record in node_records],
             starts,
         )
 

@@ -1,14 +1,19 @@
 from __future__ import annotations
 
 import json
+from collections import deque
 from datetime import datetime, timezone
-from pathlib import Path
 from time import perf_counter
 from typing import Any
 from uuid import uuid4
 
+from tacoagent.core.codec import encode_update, encode_value, serialize_for_log
+from tacoagent.core.run_log import get_run_log
+
 
 VALID_TRACE_MODES = {"on", "off"}
+TRACE_HEAD_EVENTS = 20
+TRACE_TAIL_EVENTS = 80
 
 
 def normalize_trace_mode(mode: str | None) -> str:
@@ -18,18 +23,6 @@ def normalize_trace_mode(mode: str | None) -> str:
 
 def trace_now() -> str:
     return datetime.now(timezone.utc).isoformat()
-
-
-def _safe(value: Any) -> Any:
-    if value is None or isinstance(value, (str, int, float, bool)):
-        return value
-    if isinstance(value, Path):
-        return str(value)
-    if isinstance(value, dict):
-        return {str(key): _safe(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple, set)):
-        return [_safe(item) for item in value]
-    return str(value)
 
 
 class TraceRecorder:
@@ -47,8 +40,17 @@ class TraceRecorder:
         self.approval_count = 0
         self.checkpoint_count = 0
         self.handoff_count = 0
-        self.timeline: list[dict[str, Any]] = []
+        # Full event history always lives in events.jsonl. Keeping a second
+        # in-memory copy of every graph update (which embeds whole message
+        # lists) is what made long runs grow without bound, so only the
+        # head/tail windows needed for trace.json stay in memory.
+        self._head: list[dict[str, Any]] = []
+        self._tail: deque[dict[str, Any]] = deque(maxlen=TRACE_TAIL_EVENTS)
+        self.event_count = 0
         self.workflow = ""
+        # The append-only log is the single event source; trace.json and
+        # timeline.md below are derived views over the same stream.
+        self.log = get_run_log(self.root, self.trace_id, enabled=self.enabled)
 
     @property
     def enabled(self) -> bool:
@@ -57,16 +59,16 @@ class TraceRecorder:
     def _record(self, event: dict[str, Any]) -> dict[str, Any] | None:
         if not self.enabled:
             return None
-        payload = {
-            "timestamp": trace_now(),
-            "trace_id": self.trace_id,
-            **_safe(event),
-        }
-        self.timeline.append(payload)
-        self.root.mkdir(parents=True, exist_ok=True)
-        with (self.root / "events.jsonl").open("a", encoding="utf-8") as stream:
-            stream.write(json.dumps(payload, ensure_ascii=False) + "\n")
-        return payload
+        payload = encode_value(event, limit=None)
+        kind = str(event.get("type") or event.get("category") or "event")
+        recorded = self.log.append(kind, payload) if self.log is not None else None
+        # trace.json/timeline.md stay legacy-shaped; only events.jsonl is v2.
+        if len(self._head) < TRACE_HEAD_EVENTS:
+            self._head.append(payload)
+        else:
+            self._tail.append(payload)
+        self.event_count += 1
+        return recorded if recorded is not None else payload
 
     def start(
         self,
@@ -77,7 +79,10 @@ class TraceRecorder:
     ) -> dict[str, Any] | None:
         self.task = str(inputs.get("task") or self.task)
         self.workflow = str(inputs.get("workflow", ""))
-        return self._record(
+        initial_state = {
+            key: value for key, value in inputs.items() if key != "runtime"
+        }
+        recorded = self._record(
             {
                 "type": "run_start",
                 "workflow": self.workflow,
@@ -88,8 +93,24 @@ class TraceRecorder:
                 "task_status": "running",
                 "resumed": resumed,
                 "resume_event": resume_event,
+                # Snapshot of initial inputs so state can be rebuilt from the
+                # log alone when no checkpoint snapshot survives.
+                "inputs": serialize_for_log(initial_state),
             }
         )
+        # The message surface starts from the user instruction. Resumed runs
+        # already carry it in the replayed log, so avoid duplicating it.
+        if not resumed:
+            content = str(inputs.get("instruction") or self.task or "")
+            if content:
+                self._record(
+                    {
+                        "type": "user_message",
+                        "workflow": self.workflow,
+                        "content": content,
+                    }
+                )
+        return recorded
 
     def record_custom_event(self, event: dict[str, Any]) -> dict[str, Any] | None:
         event_type = event.get("type")
@@ -112,7 +133,13 @@ class TraceRecorder:
         for node in event:
             if not str(node).startswith("__"):
                 self.node_visits[str(node)] = self.node_visits.get(str(node), 0) + 1
-        return self._record({"type": "graph_update", "category": "graph", "update": event})
+        return self._record(
+            {
+                "type": "graph_update",
+                "category": "graph",
+                "update": encode_update(event),
+            }
+        )
 
     def end(
         self,
@@ -135,10 +162,9 @@ class TraceRecorder:
                 "return_result": final_state,
             }
         )
-        head = self.timeline[:20]
-        tail_start = max(20, len(self.timeline) - 80)
-        tail = self.timeline[tail_start:]
-        omitted = max(0, len(self.timeline) - len(head) - len(tail))
+        head = list(self._head)
+        tail = list(self._tail)
+        omitted = max(0, self.event_count - len(head) - len(tail))
         payload = {
             "trace_id": self.trace_id,
             "task": self.task,
@@ -155,21 +181,25 @@ class TraceRecorder:
             "approval_count": self.approval_count,
             "checkpoint_count": self.checkpoint_count,
             "handoff_count": self.handoff_count,
+            "event_count": self.event_count,
             "timeline_head": head,
             "timeline_tail": tail,
             "timeline_omitted": omitted,
-            "return_result": _safe(final_state),
+            "return_result": encode_value(final_state, limit=None),
         }
-        (self.root / "trace.json").write_text(
-            json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
+        with (self.root / "trace.json").open("w", encoding="utf-8") as stream:
+            json.dump(payload, stream, ensure_ascii=False, indent=2)
         (self.root / "timeline.md").write_text(
-            _timeline_markdown(payload, self.timeline), encoding="utf-8"
+            _timeline_markdown(payload, [*head, *tail], omitted), encoding="utf-8"
         )
+        if self.log is not None:
+            self.log.sync()
         return payload
 
 
-def _timeline_markdown(payload: dict[str, Any], timeline: list[dict[str, Any]]) -> str:
+def _timeline_markdown(
+    payload: dict[str, Any], timeline: list[dict[str, Any]], omitted: int = 0
+) -> str:
     lines = [
         f"# TacoAgent Trace `{payload['trace_id']}`",
         "",
@@ -191,6 +221,11 @@ def _timeline_markdown(payload: dict[str, Any], timeline: list[dict[str, Any]]) 
         "## Timeline",
         "",
     ]
+    if omitted:
+        lines.append(
+            f"- … {omitted} intermediate event(s) omitted; full log in events.jsonl"
+        )
+        lines.append("")
     for event in timeline:
         label = event.get("type", "event")
         node = event.get("node") or ""
@@ -208,10 +243,19 @@ class WorkflowEventRecorder:
         self._trace_ended = False
         self.latest_node: str | None = None
 
-    def start(self, workflow: str, task: str) -> None:
-        self.trace.start(
-            {"workflow": workflow, "task": task, "instruction": task}
-        )
+    @property
+    def log(self):
+        return self.trace.log
+
+    def start(
+        self,
+        workflow: str,
+        task: str,
+        inputs: dict[str, Any] | None = None,
+    ) -> None:
+        payload = dict(inputs or {})
+        payload.update({"workflow": workflow, "task": task, "instruction": task})
+        self.trace.start(payload)
 
     def end(self, *, status: str, result: Any = None) -> dict[str, Any] | None:
         if self._trace_ended:

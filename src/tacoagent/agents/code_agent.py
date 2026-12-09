@@ -2,34 +2,24 @@ from __future__ import annotations
 
 import json
 from copy import deepcopy
+from time import monotonic
 from typing import Any, Callable
 
 from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
 
 from tacoagent.core.model import create_model
-from tacoagent.graph.node_utils import build_todo_update_tool, build_tools
-from tacoagent.graph.state import TacoGraphState, TodoItem
+from tacoagent.core.runtime import require_runtime
+from tacoagent.graph.node_utils import build_todo_update_tool, build_tools, stream_model
 from tacoagent.graph.patch_status import inspect_workspace_patch
-from tacoagent.memory import build_layered_memory, memory_event
+from tacoagent.graph.state import TacoGraphState, TodoItem
+from tacoagent.memory import MemoryService
 from tacoagent.prompt.graph_prompt import CODE_AGENT_PROMPT
 
 
-def build_layered_memory_snapshot(state: TacoGraphState) -> dict[str, Any]:
-    """Compatibility seam for the future layered-memory implementation."""
-    return build_layered_memory(state, node="codeAgent")
-
-
 def _persist_todos(state: TacoGraphState, todos: list[TodoItem]) -> None:
-    runtime = state.get("runtime")
-    if runtime is None:
-        raise ValueError("Graph state is missing runtime")
+    runtime = require_runtime(state)
     lines = ["# TacoAgent TODO", ""]
-    markers = {
-        "pending": " ",
-        "in_progress": "~",
-        "completed": "x",
-        "blocked": "!",
-    }
+    markers = {"pending": " ", "in_progress": "~", "completed": "x", "blocked": "!"}
     for item in todos:
         status = item.get("status", "pending")
         lines.append(
@@ -54,36 +44,61 @@ def _content_text(content: object) -> str:
     return str(content)
 
 
+def _extract_turns(messages: list[Any]) -> int:
+    from langchain_core.messages import AIMessage
+    return sum(1 for m in messages if isinstance(m, AIMessage))
+
+
 def run_code_agent(
     state: TacoGraphState,
     instruction: str,
     *,
     writer: Callable[[dict[str, Any]], None] | None = None,
-    max_loops: int = 10,
+    max_loops: int = 15,
+    specialist_scope: dict[str, Any] | None = None,
+    handoff_seq: int | None = None,
 ) -> dict[str, Any]:
-    """Run the workspace-scoped implementation specialist ReAct loop."""
+    """Workspace-scoped implementation specialist with optional bounded scope.
+
+    当 specialist_scope 不为 None 时，第一枪 HumanMessage 只用 scope + instruction，
+    session_id 按 handoff_seq 隔离；messages 不回传给 supervisor（避免消息膨胀）。
+    """
     instruction = instruction.strip()
     if not instruction:
         raise ValueError("instruction must not be empty")
     if max_loops <= 0:
         raise ValueError("max_loops must be greater than zero")
     emit = writer or (lambda _event: None)
+
+    session_id = str(state.get("session_id", ""))
+    if handoff_seq is not None:
+        session_id = f"codeAgent-{handoff_seq}" + (f"|{session_id}" if session_id else "")
+
     todos = deepcopy(state.get("todos", []))
     todo_tool = build_todo_update_tool(todos)
     tools = build_tools(state) + [todo_tool]
     tools_by_name = {tool.name: tool for tool in tools}
-    agent = create_model().bind_tools(tools)
-    memory = build_layered_memory_snapshot(state)
-    emit(memory_event(memory, node="codeAgent"))
-    context = {
-        "task": state.get("task", ""),
-        "instruction": instruction,
-        "session_context": state.get("session_context", ""),
-        "research_notes": state.get("research_notes", ""),
-        "sources": state.get("sources", []),
-        "verification_feedback": state.get("verification_feedback", {}),
-        "memory": memory,
-    }
+    agent = create_model(stream_usage=True).bind_tools(tools)
+
+    scoped_state: TacoGraphState = dict(state)
+    scoped_state["session_id"] = session_id
+    if specialist_scope:
+        scoped_state["task"] = str(specialist_scope.get("task_subset") or instruction)
+    memory = MemoryService.from_state(scoped_state).emit(emit, node="codeAgent")
+
+    context: dict[str, Any] = {"agent": "codeAgent", "directive": instruction}
+    if specialist_scope:
+        context["scope"] = {k: v for k, v in specialist_scope.items() if v}
+    else:
+        context.update(
+            task=state.get("task", ""),
+            session_context=state.get("session_context", ""),
+            research_notes=state.get("research_notes", ""),
+            sources=state.get("sources", []),
+            verification_feedback=state.get("verification_feedback", {}),
+            memory=memory,
+        )
+
     messages: list[Any] = [
         SystemMessage(content=CODE_AGENT_PROMPT),
         HumanMessage(content=json.dumps(context, ensure_ascii=False, default=str)),
@@ -92,10 +107,17 @@ def run_code_agent(
     summary = ""
     evidence_calls_after_change = 0
     convergence_limit = max(1, int(state.get("actor_convergence_limit", 4)))
+    actor_verification_results: list[dict[str, Any]] = []
+    tokens_used = 0
+    failed = False
+    blockers: list[str] = []
 
+    loop_started = monotonic()
     for _ in range(max_loops):
-        response = agent.invoke(messages)
+        response = stream_model(agent, messages, emit, node="codeAgent")
         messages.append(response)
+        usage = getattr(response, "usage_metadata", None) or {}
+        tokens_used += int(usage.get("total_tokens", 0) or 0)
         summary = _content_text(response.content)
         calls = getattr(response, "tool_calls", None) or []
         if not calls:
@@ -117,6 +139,14 @@ def run_code_agent(
                 result = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
             if name == todo_tool.name:
                 _persist_todos(state, todos)
+            if name in {"command_run", "test_runner"} and isinstance(result, dict):
+                actor_verification_results.append({
+                    "command": str(result.get("command") or args.get("command", "")),
+                    "ok": bool(result.get("ok", False)),
+                    "status": str(result.get("status") or (
+                        "passed" if result.get("ok") else "failed"
+                    )),
+                })
             result_event = {"type": "tool_result", "name": name, "result": result}
             emit(result_event)
             tool_events.append(result_event)
@@ -127,10 +157,16 @@ def run_code_agent(
                     name=name,
                 )
             )
-            patch_status = inspect_workspace_patch(state["runtime"].workspace)
+            patch_status = inspect_workspace_patch(require_runtime(state).workspace)
             emit({"type": "patch_status", **patch_status})
+            if isinstance(result, dict) and not result.get("ok") and result.get("policy_blocked"):
+                failed = True
+                err = str(result.get("error", ""))
+                if err and err not in blockers:
+                    blockers.append(err[:240])
             if patch_status.get("production_files_changed") and name in {
-                "file_read", "regex_search", "list_workspace_files", "command_run"
+                "file_read", "code_outline", "regex_search",
+                "list_workspace_files", "command_run", "explorer", "test_runner",
             }:
                 evidence_calls_after_change += 1
         if evidence_calls_after_change >= convergence_limit:
@@ -141,11 +177,20 @@ def run_code_agent(
             )))
             emit({"type": "convergence_required", "node": "codeAgent"})
 
+    patch_status = inspect_workspace_patch(require_runtime(state).workspace)
+    elapsed_ms = int((monotonic() - loop_started) * 1000)
     return {
-        "ok": True,
+        "ok": not failed,
         "summary": summary,
         "todos": todos,
-        "messages": messages,
+        "messages": [],  # 隔离：不回传内部消息
         "tool_events": tool_events,
-        "patch_status": inspect_workspace_patch(state["runtime"].workspace),
+        "patch_status": patch_status,
+        "actor_verification_results": actor_verification_results,
+        "blockers": blockers,
+        "usage": {
+            "turns": _extract_turns(messages),
+            "tokens": tokens_used,
+            "elapsed_ms": elapsed_ms,
+        },
     }

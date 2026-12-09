@@ -8,7 +8,7 @@ from typing import Any, Callable
 
 from langchain_core.messages import HumanMessage, SystemMessage
 
-from tacoagent.core.model import create_model
+from tacoagent.core.provider import ProviderClient
 from tacoagent.graph.node_utils import build_todo_write_tool, model_usage_event, stream_writer
 from tacoagent.graph.planner_support import execute_plan_call, plan_state_update, prepare_planner
 from tacoagent.graph.state import TacoGraphState
@@ -42,7 +42,11 @@ def _planner_model_worker(
     """Run the blocking provider call outside the graph process."""
     try:
         tool = build_todo_write_tool()
-        model = create_model(timeout=provider_timeout, max_retries=0).bind_tools([tool])
+        model = ProviderClient(
+            request_timeout=provider_timeout,
+            stream_usage=False,
+            max_retries=0,
+        ).build(tools=[tool])
         response = model.invoke([
             SystemMessage(content=SINGLE_AGENT_PLANNER_PROMPT),
             HumanMessage(content=json.dumps(planner_input, ensure_ascii=False)),

@@ -71,7 +71,12 @@ class SearchAgentTests(unittest.TestCase):
         self.assertEqual(result["sources"][0]["url"], "https://example.com/official")
         self.assertEqual(result["summary"], "Research complete with one official source.")
         self.assertEqual([event["type"] for event in written], ["tool_call", "search_results"])
-        self.assertTrue(any(isinstance(message, ToolMessage) for message in result["messages"]))
+        # messages 隔离：specialist 内部消息不回传给 supervisor（避免消息膨胀）
+        self.assertEqual(result["messages"], [])
+        # usage 字段正确回传（阈值触发 auto_handoff 依赖）
+        self.assertIn("usage", result)
+        self.assertIsInstance(result["usage"]["turns"], int)
+        self.assertIsInstance(result["usage"]["tokens"], int)
 
 
 if __name__ == "__main__":

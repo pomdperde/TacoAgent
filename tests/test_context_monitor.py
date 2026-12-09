@@ -37,15 +37,19 @@ class ContextMonitorTests(unittest.TestCase):
                 "context_token_limit": 400_000,
             })
             model.count = 260_001
-            above = context_monitor_node({
+            elide_only = context_monitor_node({
                 "runtime": RuntimeState(directory),
                 "messages": [],
                 "context_token_limit": 400_000,
             })
 
-        self.assertEqual(below["context_compression_threshold"], 260_000)
+        # Soft threshold (elision trigger) is 65% of limit.
+        self.assertEqual(below["context_soft_threshold"], 260_000)
+        self.assertFalse(below["context_should_elide"])
         self.assertFalse(below["context_should_compress"])
-        self.assertTrue(above["context_should_compress"])
+        # Above soft but below hard -> elision only, no LLM summarization.
+        self.assertTrue(elide_only["context_should_elide"])
+        self.assertFalse(elide_only["context_should_compress"])
 
     def test_reserve_cap_can_lower_ratio_threshold(self) -> None:
         model = CountingModel(55)
@@ -126,6 +130,13 @@ class ContextMonitorTests(unittest.TestCase):
         self.assertEqual(
             context_monitor_route(
                 {"passed": False, "context_should_compress": True, "context_next_node": "actor"}
+            ),
+            "context_compressor",
+        )
+        # Elision-only (above soft, below hard) still routes to compressor.
+        self.assertEqual(
+            context_monitor_route(
+                {"passed": False, "context_should_elide": True, "context_next_node": "actor"}
             ),
             "context_compressor",
         )

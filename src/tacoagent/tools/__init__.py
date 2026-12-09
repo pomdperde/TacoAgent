@@ -5,6 +5,7 @@ Future tools should live in this package and be added through
 """
 
 from .audit import ToolExecutionLogger
+from .ast_outline import CodeOutlineTool
 from .base import Tool
 from .command_run import CommandRunTool
 from .file_create import FileCreateTool
@@ -15,11 +16,13 @@ from .memory_get import MemoryGetTool
 from .factory import build_structured_tools, create_tools
 from .registry import ToolRegistry, build_tool_registry
 from .regex_search import RegexSearchTool
+from .subagent import ExplorerTool, TestRunnerTool
 from .workspace import ListWorkspaceFilesTool
 from .web_search_tool import WebSearchTool
 
 __all__ = [
     "ListWorkspaceFilesTool",
+    "CodeOutlineTool",
     "FileCreateTool",
     "FileDeleteTool",
     "CommandRunTool",
@@ -29,6 +32,8 @@ __all__ = [
     "Tool",
     "NonUniqueTextError",
     "RegexSearchTool",
+    "ExplorerTool",
+    "TestRunnerTool",
     "ToolExecutionLogger",
     "ToolRegistry",
     "build_tool_registry",
