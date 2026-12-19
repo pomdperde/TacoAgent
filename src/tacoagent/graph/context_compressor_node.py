@@ -231,7 +231,6 @@ def context_compressor_node(state: TacoGraphState) -> dict[str, Any]:
         "verifier_summary": _short_text(state.get("verifier_summary", ""), 1000),
         "last_error": _short_text(state.get("last_error", ""), 1400),
         "verification_results": verification_results,
-        "history_summary": summary,
         # 压缩后的 session 边界：handoff 累计归零，snapshot 继续承接后续 scope
         "handoff_cost_accum": {"tokens": 0, "turns": 0},
         "handoff_session_snapshot": handoff_snapshot,

@@ -132,7 +132,6 @@ class ContextState(TypedDict, total=False):
     research_notes: str
     sources: list[SourceItem]
     session_context: str
-    memory_snapshot: LayeredMemory
     memory_semantic_recall: bool
     memory_profile_mode: str
     context_summary: str
@@ -149,7 +148,6 @@ class ContextState(TypedDict, total=False):
     context_should_compress: bool
     context_next_node: str
     compression_events: list[CompressionEvent]
-    history_summary: str
 
 
 class HandoffState(TypedDict, total=False):

@@ -130,7 +130,7 @@ class ContextCompressorTests(unittest.TestCase):
         self.assertEqual(len(result["agent_handoffs"]), 6)
         self.assertEqual(len(result["agent_handoffs"][0]["result"]), 800)
         self.assertEqual(len(result["verification_results"][0]["stdout"]), 1200)
-        self.assertIn(result["history_summary"], history_text)
+        self.assertIn(result["context_summary"], history_text)
         self.assertTrue(compaction_ledger_exists)
         self.assertEqual(len(result["compression_events"]), 2)
         event = result["compression_events"][-1]

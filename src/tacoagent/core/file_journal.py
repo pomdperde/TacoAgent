@@ -76,20 +76,30 @@ class FileJournal:
             Path(temporary).unlink(missing_ok=True)
 
     def _install(self, path, data, mode):
+        """Exclusively create ``path`` and never replace a concurrent writer.
+
+        Publication uses ``O_EXCL`` instead of linking a temporary name. A
+        linked temporary can be relocated by an external cleaner before it is
+        unlinked, which leaves the destination with ``st_nlink == 2`` forever;
+        every later edit then fails the ``version`` hard-link check.
+        """
         path.parent.mkdir(parents=True, exist_ok=True)
         self._no_links(path)
-        fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=".taco-write-")
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+        try:
+            fd = os.open(path, flags, 0o600)
+        except FileExistsError:
+            raise FileConflictError("File was created concurrently") from None
         try:
             with os.fdopen(fd, "wb") as stream:
                 stream.write(data)
                 stream.flush()
                 os.fsync(stream.fileno())
             if mode is not None:
-                os.chmod(temporary, mode)
-            # Exclusive publication: never replace a concurrently created file.
-            os.link(temporary, path)
-        finally:
-            Path(temporary).unlink(missing_ok=True)
+                os.chmod(path, mode)
+        except BaseException:
+            path.unlink(missing_ok=True)
+            raise
 
     def _exchange(self, relative, expected, data, mode, record):
         path = self.path(relative)
@@ -113,12 +123,10 @@ class FileJournal:
         except BaseException:
             if moved:
                 try:
-                    os.link(captured, path)
-                except OSError:
+                    self._install(path, captured.read_bytes(), mode)
+                except (OSError, FileConflictError):
                     # Keep the displaced content when a concurrent writer owns path.
                     pass
-                else:
-                    captured.unlink()
             raise
         # Retain the displaced inode: an external editor may still have an open
         # handle to it. Never discard those late writes; manual recovery can

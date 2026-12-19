@@ -121,6 +121,15 @@ class FileRollbackTests(unittest.TestCase):
             self.assertFalse(self.journal.rollback(result['change_id'])['ok'])
         self.assertEqual(path.read_text(), 'user')
 
+    def test_published_files_keep_a_single_link(self):
+        FileCreateTool(self.sandbox).invoke(file_path='a', content='agent')
+        path = self.root / 'a'
+        self.assertEqual(os.stat(path).st_nlink, 1)
+        FileEditTool(self.sandbox).invoke(file_path='a', old_text='agent', new_text='agent2')
+        self.assertEqual(os.stat(path).st_nlink, 1)
+        self.assertEqual(path.read_text(), 'agent2')
+        self.assertFalse(list(self.root.rglob('.taco-write-*')))
+
     def test_legacy_snapshot_cannot_force_overwrite(self):
         from tacoagent.core.checkpoint import restore_workspace_git
         path = self.root / 'a'

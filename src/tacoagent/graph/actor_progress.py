@@ -2,6 +2,14 @@
 
 A turn "made progress" only when a tool produced a new, meaningful result;
 repeated reads, policy blocks, and failed calls do not extend the loop.
+
+Progress is split into two signals:
+
+* **activity** — any new, successful observation (a different file read, a new
+  search result). Activity keeps the loop alive but must not buy extra time.
+* **productive progress** — a successful edit or command/test execution. Only
+  productive work extends the soft deadline, so exploration cannot run out the
+  instance clock.
 """
 
 from __future__ import annotations
@@ -11,15 +19,28 @@ from typing import Any
 
 NO_PROGRESS_TURN_LIMIT = 3
 
+PRODUCTIVE_TOOLS = {
+    "file_edit",
+    "file_create",
+    "file_delete",
+    "command_run",
+    "test_runner",
+}
+
 
 class ProgressDetector:
     def __init__(self, *, no_progress_turn_limit: int = NO_PROGRESS_TURN_LIMIT) -> None:
         self._seen: set[str] = set()
         self._limit = max(1, int(no_progress_turn_limit))
         self.no_progress_turns = 0
+        # Whether the most recent recorded result was productive. Callers read
+        # this right after ``record_tool_result`` returns True.
+        self.last_result_productive = False
+        self.has_productive_progress = False
 
     def record_tool_result(self, name: str, args: dict[str, Any], result: Any) -> bool:
-        """Remember a tool outcome and report whether it is new progress."""
+        """Remember a tool outcome and report whether it is new activity."""
+        self.last_result_productive = False
         signature = json.dumps(
             {"name": name, "args": args, "result": result},
             ensure_ascii=False, default=str, sort_keys=True,
@@ -30,6 +51,9 @@ class ProgressDetector:
         )
         if meaningful and signature not in self._seen:
             self._seen.add(signature)
+            if name in PRODUCTIVE_TOOLS:
+                self.last_result_productive = True
+                self.has_productive_progress = True
             return True
         return False
 

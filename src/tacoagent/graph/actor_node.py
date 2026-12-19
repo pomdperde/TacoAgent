@@ -20,6 +20,7 @@ from tacoagent.graph.actor_budget import (
     _extend_soft_deadline,
     _provider_call_timeout,
 )
+from tacoagent.graph.actor_context import compact_actor_messages
 from tacoagent.graph.actor_policy import (
     EDIT_TOOLS,
     POLICY_REPROMPT_THRESHOLD,
@@ -259,11 +260,12 @@ def actor_node(state: TacoGraphState) -> dict[str, Any]:
                     "budget_type": "tokens", "tokens_used": tokens_used,
                     "token_budget": token_budget})
             break
-        if now >= soft_deadline and progress.no_progress_turns:
+        if now >= soft_deadline and not progress.has_productive_progress:
             exit_reason = "soft_budget_without_progress"
             writer({"type": "actor_soft_budget_reached", "node": "actor",
                     "elapsed_seconds": round(now - actor_started, 3),
-                    "no_progress_turns": progress.no_progress_turns})
+                    "no_progress_turns": progress.no_progress_turns,
+                    "productive_progress": False})
             break
 
         if use_compact_reprompt:
@@ -339,6 +341,7 @@ def actor_node(state: TacoGraphState) -> dict[str, Any]:
             break
 
         turn_made_progress = False
+        turn_made_productive = False
         retries: list[str] = []
         reprompt = False
         for call in calls:
@@ -364,6 +367,8 @@ def actor_node(state: TacoGraphState) -> dict[str, Any]:
                 result = invoke_tool(by_name.get(name), bounded_args)
                 if progress.record_tool_result(name, bounded_args, result):
                     turn_made_progress = True
+                    if progress.last_result_productive:
+                        turn_made_productive = True
                 verification = _verification_result_from_tool(name, result, bounded_args)
                 if verification is not None:
                     actor_verification_results.append(verification)
@@ -398,13 +403,19 @@ def actor_node(state: TacoGraphState) -> dict[str, Any]:
                 consecutive_policy_blocks = 0
                 break
 
+        compacted, compaction_stats = compact_actor_messages(messages)
+        if compaction_stats is not None:
+            messages = compacted
+            writer({"type": "actor_context_compacted", "node": "actor",
+                    **compaction_stats})
         writer({"type": "actor_turn_end", "node": "actor", "turn": turn_count,
                 "tool_calls": len(calls),
                 "stop_reason": _response_stop_reason(response) or "tool_use",
-                "made_progress": turn_made_progress})
+                "made_progress": turn_made_progress,
+                "made_productive_progress": turn_made_productive})
         if retries:
             messages.append(HumanMessage(content="\n".join(retries)))
-        if turn_made_progress:
+        if turn_made_productive:
             old_deadline = soft_deadline
             soft_deadline = _extend_soft_deadline(
                 soft_deadline, maximum_deadline=maximum_deadline,

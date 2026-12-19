@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+import json
 import tempfile
 import unittest
 import subprocess
 from pathlib import Path
 from unittest.mock import patch
 
-from langchain_core.messages import AIMessage, ToolMessage
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 
 from tacoagent.core.runtime import RuntimeState
 from tacoagent.graph.actor_budget import (
@@ -28,6 +29,10 @@ from tacoagent.graph.actor_policy import (
     _response_stop_reason,
     _tool_calls_are_truncated,
     _tool_policy_rejection,
+)
+from tacoagent.graph.actor_context import (
+    compact_actor_messages,
+    estimate_context_tokens,
 )
 from tacoagent.graph.actor_progress import NO_PROGRESS_TURN_LIMIT, ProgressDetector
 from tacoagent.graph.verifier_node import verifier_node, verifier_route
@@ -658,6 +663,68 @@ class GraphNodeTests(unittest.TestCase):
         self.assertIn("FAILED test_widget", feedback["failed_commands"][0]["evidence"])
         self.assertLessEqual(len(feedback["failed_commands"][0]["evidence"]), 1800)
         self.assertEqual(feedback["failed_checks"][0]["name"], "behavior")
+
+    def test_only_productive_tools_count_as_actor_progress(self) -> None:
+        detector = ProgressDetector(no_progress_turn_limit=2)
+        self.assertTrue(detector.record_tool_result(
+            "file_read", {"file_path": "a.py"}, {"ok": True, "content": "x"}
+        ))
+        self.assertFalse(detector.last_result_productive)
+        self.assertFalse(detector.has_productive_progress)
+        self.assertTrue(detector.record_tool_result(
+            "file_edit", {"file_path": "a.py"}, {"ok": True}
+        ))
+        self.assertTrue(detector.last_result_productive)
+        self.assertTrue(detector.has_productive_progress)
+        self.assertFalse(detector.record_tool_result(
+            "command_run", {"command": "pytest"}, {"ok": False, "stderr": "boom"}
+        ))
+        self.assertFalse(detector.last_result_productive)
+
+    def test_actor_context_compacts_old_tool_history(self) -> None:
+        messages: list[object] = [
+            SystemMessage(content="system"),
+            HumanMessage(content="task"),
+            HumanMessage(content="policy"),
+        ]
+        for index in range(20):
+            call_id = f"call-{index}"
+            messages.append(AIMessage(
+                content="",
+                tool_calls=[{
+                    "name": "file_read",
+                    "args": {"file_path": f"module_{index}.py"},
+                    "id": call_id,
+                }],
+            ))
+            messages.append(ToolMessage(
+                content=json.dumps({"ok": True, "content": "x" * 4_000}),
+                tool_call_id=call_id,
+                name="file_read",
+            ))
+        before = estimate_context_tokens(messages)
+        compacted, stats = compact_actor_messages(
+            messages, token_limit=1_000, keep_recent=6
+        )
+        self.assertIsNotNone(stats)
+        self.assertLess(len(compacted), len(messages))
+        self.assertEqual(compacted[0].content, "system")
+        self.assertEqual(compacted[1].content, "task")
+        self.assertEqual(compacted[2].content, "policy")
+        self.assertNotIsInstance(compacted[3], ToolMessage)
+        self.assertLess(stats["after_tokens"], before)
+        self.assertLess(estimate_context_tokens(compacted), before)
+
+    def test_actor_context_keeps_short_history_untouched(self) -> None:
+        messages: list[object] = [
+            SystemMessage(content="system"),
+            HumanMessage(content="task"),
+            HumanMessage(content="policy"),
+            AIMessage(content="thinking"),
+        ]
+        compacted, stats = compact_actor_messages(messages, token_limit=1)
+        self.assertIsNone(stats)
+        self.assertEqual(compacted, messages)
 
 
 if __name__ == "__main__":
