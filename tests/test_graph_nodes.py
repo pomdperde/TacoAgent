@@ -622,6 +622,64 @@ class GraphNodeTests(unittest.TestCase):
         self.assertFalse(result["passed"])
         self.assertEqual(result["verification_status"], "failed")
 
+    def test_verifier_rejects_unexecuted_target_tests(self) -> None:
+        with tempfile.TemporaryDirectory() as directory, patch(
+            "tacoagent.graph.verifier_node._run_verification_commands", return_value=[]
+        ), patch("tacoagent.graph.verifier_node.create_model") as create:
+            result = verifier_node({
+                "runtime": RuntimeState(directory),
+                "target_test_commands": ["python -m pytest 'a.py::test_x' -q"],
+            })
+
+        create.assert_not_called()
+        self.assertFalse(result["passed"])
+        self.assertEqual(result["verification_status"], "failed")
+        self.assertIn("not executed", result["verifier_summary"])
+
+    def test_verifier_target_failure_overrides_model_approval(self) -> None:
+        command = "python -m pytest 'a.py::test_x' -q"
+        with tempfile.TemporaryDirectory() as directory, patch(
+            "tacoagent.graph.verifier_node._run_verification_commands",
+            return_value=[{
+                "command": command, "ok": False, "status": "failed",
+                "category": "command_failed", "exit_code": 1,
+                "stdout": "FAILED a.py::test_x", "stderr": "",
+            }],
+        ), patch("tacoagent.graph.verifier_node.create_model") as create:
+            result = verifier_node({
+                "runtime": RuntimeState(directory),
+                "target_test_commands": [command],
+            })
+
+        create.assert_not_called()
+        self.assertFalse(result["passed"])
+        self.assertEqual(result["verification_status"], "failed")
+
+    def test_verifier_target_pass_does_not_need_model_approval(self) -> None:
+        command = "python -m pytest 'a.py::test_x' -q"
+        review = AIMessage(
+            content='{"passed":false,"reason":"unsure","checks":[],"recommended_next_instruction":"do more"}'
+        )
+        with tempfile.TemporaryDirectory() as directory, patch(
+            "tacoagent.graph.verifier_node.create_model", return_value=FakeBoundModel([review])
+        ), patch(
+            "tacoagent.graph.verifier_node.inspect_workspace_patch",
+            return_value={"production_files_changed": ["astropy/table/table.py"]},
+        ):
+            result = verifier_node({
+                "runtime": RuntimeState(directory),
+                "require_production_patch": True,
+                "target_test_commands": [command],
+                "actor_verification_results": [{
+                    "command": command, "ok": True, "status": "passed",
+                    "category": "command_passed", "exit_code": 0,
+                    "stdout": "1 passed", "stderr": "",
+                }],
+            })
+
+        self.assertTrue(result["passed"])
+        self.assertEqual(result["verification_status"], "passed")
+
     def test_verifier_route(self) -> None:
         self.assertEqual(verifier_route({"passed": True}), "final")
         self.assertEqual(verifier_route({"verification_status": "blocked"}), "final")

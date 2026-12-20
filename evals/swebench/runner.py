@@ -35,8 +35,16 @@ STREAMS: dict[str, EventStream] = {
 }
 
 
+def target_test_commands(instance: SWEInstance) -> list[str]:
+    """FAIL_TO_PASS 目标测试是官方验收口径，verifier 必须真实执行并通过。"""
+    if not instance.fail_to_pass:
+        return []
+    tests = " ".join(f"'{test}'" for test in instance.fail_to_pass)
+    return [f"python -m pytest {tests} -q"]
+
+
 def build_task(instance: SWEInstance) -> str:
-    return f"""Resolve this GitHub issue in the current repository.
+    task = f"""Resolve this GitHub issue in the current repository.
 
 Issue:
 {instance.problem_statement}
@@ -52,6 +60,13 @@ Requirements:
 - Do not modify TacoAgent runtime files as part of the solution.
 - Finish with a concise summary of changed files and tests run.
 """
+    if instance.fail_to_pass:
+        task += (
+            "\nTarget tests (official acceptance criteria — run them and make them pass before finishing):\n"
+            + "\n".join(f"- {test}" for test in instance.fail_to_pass)
+            + "\n"
+        )
+    return task
 
 
 def _append_jsonl(path: Path, payload: dict[str, Any]) -> None:
@@ -167,6 +182,7 @@ def run_instance(
             kwargs["total_time_budget_seconds"] = total_time_budget_seconds
             kwargs["memory_profile_mode"] = memory_profile
             kwargs["verification_docker_image"] = instance.docker_image
+            kwargs["target_test_commands"] = target_test_commands(instance)
         if workflow_mode == "multi-agent":
             kwargs["disable_web_search"] = True
         if workflow_mode == "react":
@@ -483,7 +499,7 @@ def main() -> None:
     parser.add_argument("--max-attempts", type=int, default=3)
     parser.add_argument("--dataset", default=DATASET_NAME)
     parser.add_argument("--run-id", default=f"smoke-{datetime.now():%Y%m%d-%H%M%S}")
-    parser.add_argument("--output-dir", type=Path, default=Path("evals/results/swebench-smoke"))
+    parser.add_argument("--output-dir", type=Path, default=Path("evals/runs"))
     parser.add_argument("--resume", action="store_true")
     parser.add_argument(
         "--instance-timeout",

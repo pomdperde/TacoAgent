@@ -1,4 +1,4 @@
-﻿"""Durable, conservative undo for attributable file-tool writes.
+"""Durable, conservative undo for attributable file-tool writes.
 
 All participating writers share a process lock. External writers are checked
 again after capturing the destination; installation never overwrites a path.

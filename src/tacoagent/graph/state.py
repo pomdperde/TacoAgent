@@ -116,6 +116,8 @@ class VerificationState(TypedDict, total=False):
     """Command evidence and the final verifier verdict."""
 
     verification_commands: list[str]
+    # SWE-bench 等基准注入的 FAIL_TO_PASS 目标测试命令；存在时是唯一权威判据
+    target_test_commands: list[str]
     verification_results: list[VerificationResult]
     actor_verification_results: list[VerificationResult]
     verification_docker_image: str
@@ -127,7 +129,8 @@ class VerificationState(TypedDict, total=False):
 
 
 class ContextState(TypedDict, total=False):
-    """Compression, memory snapshot, and prompt-history accounting."""
+    """memory_snapshot holds retrieved layers. context_summary compresses the
+    current conversation. research_notes holds specialist findings only."""
 
     research_notes: str
     sources: list[SourceItem]
@@ -203,17 +206,38 @@ class IntentState(TypedDict, total=False):
     disable_web_search: bool
 
 
+def merge_context(previous: ContextState, patch: ContextState) -> ContextState:
+    return {**previous, **patch}
+
+
 class TacoGraphState(
     CoreState,
     VerificationState,
-    ContextState,
     HandoffState,
     ReactState,
     BudgetState,
     IntentState,
 ):
-    """Flat LangGraph state composed from domain-specific field groups.
+    """Persist context in one channel. Nodes receive a flat compatibility view."""
 
-    LangGraph merges sibling TypedDicts into one flat key space, so nodes keep
-    reading ``state["<field>"]`` while the schema stays organised by domain.
-    """
+    context: Annotated[ContextState, merge_context]
+
+
+def pack_context(values: dict[str, Any]) -> dict[str, Any]:
+    result = dict(values)
+    context = dict(result.pop("context", {}))
+    legacy = result.pop("history_summary", None)
+    if legacy is not None:
+        context.setdefault("context_summary", legacy)
+    for key in ContextState.__annotations__:
+        if key in result:
+            context[key] = result.pop(key)
+    if context:
+        result["context"] = context
+    return result
+
+
+def node_view(values: dict[str, Any]) -> dict[str, Any]:
+    result = dict(values)
+    result.update(result.pop("context", {}))
+    return result

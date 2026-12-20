@@ -37,12 +37,28 @@ def verifier_node(state: TacoGraphState) -> dict[str, Any]:
             "soft_budget_seconds": soft_budget,
             "remaining_run_seconds": remaining_run})
     command_results = _run_verification_commands(state, deadline=deadline)
+    required_commands = [
+        str(command).strip()
+        for command in state.get("target_test_commands", [])
+        if str(command).strip()
+    ]
+
+    def _executed(command: str) -> list[dict[str, Any]]:
+        # Docker 路径会把多条命令合并成一段脚本，因此用包含关系匹配。
+        return [item for item in command_results if command in str(item.get("command", ""))]
+
+    missing_required = [command for command in required_commands if not _executed(command)]
+    required_results = [item for command in required_commands for item in _executed(command)]
+    required_passed = bool(required_commands) and not missing_required and all(
+        item.get("status") == "passed" for item in required_results
+    )
     preliminary_feedback = build_verification_feedback(command_results)
     verifier_input = {
         "task": state.get("task", ""),
         "plan_summary": state.get("plan_summary", ""),
         "acceptance_criteria": state.get("acceptance_criteria", []),
         "verification_commands": state.get("verification_commands", []),
+        "target_test_commands": required_commands,
         "last_actor_summary": state.get("last_actor_summary", ""),
         "verification_results": preliminary_feedback,
         "patch_status": inspect_workspace_patch(require_runtime(state).workspace),
@@ -54,7 +70,7 @@ def verifier_node(state: TacoGraphState) -> dict[str, Any]:
     commands_blocked = bool(command_statuses & {"blocked", "timed_out"})
     # Failed or unavailable command evidence is already conclusive. Asking a
     # model to rediscover that conclusion only burns the correction budget.
-    should_review = not commands_failed and not commands_blocked
+    should_review = not commands_failed and not commands_blocked and not missing_required
     remaining = max(0, int(deadline - monotonic()))
     if should_review and remaining > 0:
         provider_started = monotonic()
@@ -84,12 +100,21 @@ def verifier_node(state: TacoGraphState) -> dict[str, Any]:
     patch_required = bool(state.get("require_production_patch", False))
     patch_passed = (not patch_required) or bool(patch_status.get("production_files_changed"))
     review_available = bool(review)
-    passed = model_passed and not commands_failed and not commands_blocked and commands_conclusive and patch_passed
+    if required_commands:
+        # 有官方目标测试时，它是唯一权威判据；模型审查只用于生成反馈，
+        # 不能再把未执行或失败的目标测试“审”成通过。
+        passed = required_passed and patch_passed
+    else:
+        passed = model_passed and not commands_failed and not commands_blocked and commands_conclusive and patch_passed
     reason = str(review.get("reason", "Verifier returned no valid assessment"))
     if commands_failed:
         reason = "One or more verification commands ran and failed"
     elif commands_blocked:
         reason = "Verification is blocked by the local environment or command timeout"
+    if missing_required:
+        reason = "Target FAIL_TO_PASS tests were not executed"
+    elif required_commands and not required_passed:
+        reason = "Target FAIL_TO_PASS tests failed"
     if patch_required and not patch_passed:
         reason = "No meaningful implementation change was produced"
     todos = deepcopy(state.get("todos", []))
@@ -100,6 +125,12 @@ def verifier_node(state: TacoGraphState) -> dict[str, Any]:
     last_error = "" if passed else str(review.get("recommended_next_instruction") or reason)
     if patch_required and not patch_passed:
         last_error = "Create a focused implementation edit that resolves the issue; the current change is empty or contains only supporting artifacts."
+    if required_commands and not required_passed:
+        last_error = (
+            "The required target tests must run and pass before finishing. "
+            + ("They were not executed. " if missing_required else "They still fail. ")
+            + "Reproduce and fix them with: " + " ; ".join(required_commands)
+        )
     checks = list(review.get("checks", []))
     feedback = build_verification_feedback(
         command_results,
@@ -113,6 +144,9 @@ def verifier_node(state: TacoGraphState) -> dict[str, Any]:
     elif "blocked" in command_statuses:
         verification_status = "blocked"
     elif commands_failed:
+        verification_status = "failed"
+    elif required_commands and not required_passed:
+        # 目标测试缺失或失败都应回到 actor，而不是当成“无法验证”直接收尾。
         verification_status = "failed"
     elif not review_available:
         verification_status = "not_verified"

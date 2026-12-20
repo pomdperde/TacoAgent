@@ -48,10 +48,19 @@ def run_verification_commands(
         for item in actor_results
         if str(item.get("command", "")).strip()
     }
-    commands = list(dict.fromkeys(
+    required = [
         str(command).strip()
-        for command in state.get("verification_commands", [])
-        if str(command).strip() and str(command).strip() not in completed_commands
+        for command in state.get("target_test_commands", [])
+        if str(command).strip()
+    ]
+    # 目标测试（FAIL_TO_PASS）优先执行，其余命令按 planner 建议补充。
+    commands = list(dict.fromkeys(
+        [command for command in required if command not in completed_commands]
+        + [
+            str(command).strip()
+            for command in state.get("verification_commands", [])
+            if str(command).strip() and str(command).strip() not in completed_commands
+        ]
     ))
     results = actor_results
     remaining = max(0, int(deadline - monotonic()))
