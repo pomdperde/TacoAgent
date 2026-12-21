@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from time import monotonic, sleep
 from typing import Any, Callable
 
-from tacoagent.core.model import create_model, usage_fields
+from tacoagent.core.model import ModelClient, ModelResponse, create_model, usage_fields
 
 MIN_REQUEST_TIMEOUT = 1.0
 DEFAULT_BACKOFF_SECONDS = 0.5
@@ -71,7 +71,7 @@ class ProviderClient:
     backoff_seconds: float = DEFAULT_BACKOFF_SECONDS
     backoff_factor: float = 2.0
     max_backoff_seconds: float = MAX_BACKOFF_SECONDS
-    factory: Callable[..., Any] = create_model
+    factory: Callable[..., ModelClient] = create_model
 
     def remaining(self) -> float | None:
         if not self.deadline:
@@ -81,7 +81,7 @@ class ProviderClient:
     def timeout(self) -> float:
         return bounded_request_timeout(self.request_timeout, deadline=self.deadline)
 
-    def build(self, *, tools: Any = None, **kwargs: Any) -> Any:
+    def build(self, *, tools: Any = None, **kwargs: Any) -> ModelClient:
         model = self.factory(
             self.model,
             dotenv_path=self.dotenv_path,
@@ -90,7 +90,12 @@ class ProviderClient:
             stream_usage=self.stream_usage,
             **kwargs,
         )
-        return model.bind_tools(tools) if tools is not None else model
+        if tools is None:
+            return model
+        bind = getattr(model, "bind_tools", None)
+        if bind is None:
+            raise TypeError("This model client does not support tool binding")
+        return bind(tools)
 
     def retry_delay(
         self,
@@ -123,7 +128,7 @@ class ProviderClient:
         can_retry: Callable[[BaseException], bool] | None = None,
         sleep_fn: Callable[[float], None] = sleep,
         **kwargs: Any,
-    ) -> Any:
+    ) -> ModelResponse:
         attempt = 0
         while True:
             try:

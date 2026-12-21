@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 from time import perf_counter
+from tacoagent.graph.state import node_view
 from typing import Any, Iterator
 
 from langgraph.graph import END, START, StateGraph
@@ -19,6 +20,7 @@ from tacoagent.workflow.single_agent_workflow import _observed_node
 
 
 def react_node(state: TacoGraphState) -> dict[str, Any]:
+    state = node_view(state)
     runtime = require_runtime(state)
     try:
         from langgraph.config import get_stream_writer

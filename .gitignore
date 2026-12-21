@@ -11,3 +11,9 @@ workspace/
 evals/results/swebench-smoke/
 .swe-official/
 logs/
+
+evals/runs/
+evals/results/
+.tmp-tests/
+*.log
+.pytest_cache/

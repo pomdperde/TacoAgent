@@ -15,7 +15,7 @@ def main() -> None:
     parser.add_argument("--run-id", default="tacoagent-smoke")
     parser.add_argument("--workers", type=int, default=1)
     parser.add_argument("--timeout", type=int, default=1800)
-    parser.add_argument("--report-dir", type=Path, default=Path("evals/results/swebench-smoke/official"))
+    parser.add_argument("--report-dir", type=Path, default=Path("evals/runs/official"))
     args = parser.parse_args()
     report_dir = args.report_dir.resolve()
     report_dir.mkdir(parents=True, exist_ok=True)

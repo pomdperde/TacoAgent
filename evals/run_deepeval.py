@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from uuid import uuid4
 import json
 import os
 import statistics
@@ -353,7 +354,7 @@ def main() -> int:
         },
         "cases": case_results,
     }
-    output_dir = PROJECT_ROOT / "evals" / "results"
+    output_dir = PROJECT_ROOT / "evals" / "runs" / uuid4().hex
     output_dir.mkdir(parents=True, exist_ok=True)
     output_path = output_dir / "latest.json"
     output_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")

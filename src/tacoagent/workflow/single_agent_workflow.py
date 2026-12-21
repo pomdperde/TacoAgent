@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from tacoagent.graph.state import node_view, pack_context
 from typing import Any, Callable, Iterator
 from time import perf_counter
 from time import monotonic
@@ -54,6 +55,7 @@ def _observed_node(
             writer = lambda _event: None
         started_at = trace_now()
         started = perf_counter()
+        state = node_view(state)
         instruction = _node_instruction(name, state)
         writer(
             {
@@ -96,7 +98,7 @@ def _observed_node(
                 "task_status": "completed",
             }
         )
-        return output
+        return pack_context(output)
 
     return observed
 
@@ -219,6 +221,7 @@ def stream_workflow_events(
     context_keep_recent_tokens: int = 20_000,
     memory_profile_mode: str = "node-trimmed",
     verification_docker_image: str = "",
+    target_test_commands: list[str] | None = None,
     checkpoint_mode: str = "light",
     user_channel: Any = None,
     approval_mode: str = "inline",
@@ -280,6 +283,7 @@ def stream_workflow_events(
         "context_keep_recent_tokens": context_keep_recent_tokens,
         "memory_profile_mode": memory_profile_mode,
         "verification_docker_image": verification_docker_image,
+        "target_test_commands": list(target_test_commands or []),
         "user_channel": user_channel,
     }
     yield from stream_graph_workflow(

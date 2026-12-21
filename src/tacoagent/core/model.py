@@ -1,14 +1,47 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 import hashlib
 import os
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator, Protocol
+
 
 from dotenv import dotenv_values, load_dotenv
 from langchain_openai import ChatOpenAI
 
 from tacoagent.core.run_log import current_node, current_run_log, serialize_for_log
+
+
+class ModelResponse(Protocol):
+    @property
+    def content(self) -> Any: ...
+
+    @property
+    def usage_metadata(self) -> Any: ...
+
+
+class ModelClient(Protocol):
+    """Backends return message objects with normalized token usage."""
+
+    def invoke(self, input: Any, /) -> ModelResponse: ...
+    def stream(self, input: Any, /) -> Iterator[ModelResponse]: ...
+
+
+_factory: ContextVar[Callable[..., ModelClient] | None] = ContextVar(
+    "taco_model_factory", default=None
+)
+
+
+@contextmanager
+def use_model_factory(factory: Callable[..., ModelClient]) -> Iterator[None]:
+    """Override all create_model calls for this execution context, including nested nodes."""
+    token = _factory.set(factory)
+    try:
+        yield
+    finally:
+        _factory.reset(token)
 
 
 DEFAULT_MODEL = "gpt-4o-mini"
@@ -55,8 +88,11 @@ def create_model(
     *,
     dotenv_path: str | Path | None = None,
     **kwargs: Any,
-) -> ChatOpenAI:
+) -> ModelClient:
     """Create ``ChatOpenAI`` from ``TACO_*`` (or legacy ``OPENAI_*``) settings."""
+    factory = _factory.get()
+    if factory is not None:
+        return factory(model, dotenv_path=dotenv_path, **kwargs)
     env_file = load_env(dotenv_path)
 
     api_key = _first_env(API_KEY_ENV_VARS)

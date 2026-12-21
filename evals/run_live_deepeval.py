@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from uuid import uuid4
 import json
 import os
 import statistics
@@ -233,7 +234,7 @@ def main() -> int:
             "Metrics are deterministic artifact/trajectory checks; no separate LLM judge was used.",
         ],
     }
-    output = PROJECT_ROOT / "evals" / "results" / "live_latest.json"
+    output = PROJECT_ROOT / "evals" / "runs" / uuid4().hex / "live_latest.json"
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     print(json.dumps(report, ensure_ascii=False, indent=2))

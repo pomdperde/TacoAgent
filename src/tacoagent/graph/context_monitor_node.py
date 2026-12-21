@@ -92,6 +92,8 @@ def context_monitor_node(state: TacoGraphState) -> dict[str, Any]:
 
 
 def context_monitor_route(state: TacoGraphState) -> str:
+    from tacoagent.graph.state import node_view
+    state = node_view(state)
     if state.get("passed"):
         return "final"
     # Route to compressor for either elision (soft) or summarization (hard).

@@ -20,7 +20,7 @@ from .register_langsmith import register_run
 from .runner import run_smoke
 
 
-DEFAULT_OUTPUT_ROOT = Path("evals/results/swebench-smoke")
+DEFAULT_OUTPUT_ROOT = Path("evals/runs")
 
 
 @contextmanager
@@ -127,8 +127,8 @@ def _run_official_harness(
     report_dir.mkdir(parents=True, exist_ok=True)
     command = [
         sys.executable,
-        "-m",
-        "swebench.harness.run_evaluation",
+        # harness_compat 注入 Windows 缺失的 resource 等 shim 后再调用官方 harness。
+        str(Path(__file__).with_name("harness_compat.py").resolve()),
         "--dataset_name",
         DATASET_NAME,
         "--predictions_path",

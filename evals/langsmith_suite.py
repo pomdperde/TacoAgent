@@ -110,7 +110,7 @@ def _workspace_files(workspace: Path) -> list[str]:
 @traceable(name="tacoagent_workflow_evaluation_target")
 def tacoagent_target(inputs: dict[str, Any]) -> dict[str, Any]:
     """Run one isolated real workflow and return observable outcomes."""
-    mode = os.getenv("TACO_LANGSMITH_WORKFLOW_MODE") or str(
+    mode = inputs.get("comparison_mode") or os.getenv("TACO_LANGSMITH_WORKFLOW_MODE") or str(
         inputs.get("workflow_mode", "single-agent")
     )
     directory = tempfile.mkdtemp(prefix="tacoagent-langsmith-")

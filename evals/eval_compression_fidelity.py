@@ -21,6 +21,7 @@ Examples:
 
 from __future__ import annotations
 
+from uuid import uuid4
 import argparse
 import json
 import tempfile
@@ -408,7 +409,7 @@ def main() -> None:
                         help="Path to compactions.jsonl for replay mode.")
     parser.add_argument("--limit", type=int, default=0,
                         help="Max records to evaluate in replay mode (0 = all).")
-    parser.add_argument("--output", default="evals/results/compression_fidelity_latest.json")
+    parser.add_argument("--output", default=f"evals/runs/{uuid4().hex}/compression_fidelity_latest.json")
     args = parser.parse_args()
 
     if args.mode == "synthetic":

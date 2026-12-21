@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 from pathlib import Path
+from tacoagent.graph.state import node_view, pack_context
 from typing import Any
 from uuid import uuid4
 
@@ -90,7 +91,7 @@ def stream_graph_workflow(
         if stream_version is not None:
             stream_kwargs["version"] = stream_version
         for part in iter_with_run_log(
-            recorder.log, graph.stream(clean_inputs, **stream_kwargs)
+            recorder.log, graph.stream(pack_context(clean_inputs), **stream_kwargs)
         ):
             split = _split_stream_part(part)
             if split is None:
@@ -106,7 +107,7 @@ def stream_graph_workflow(
             if not isinstance(event, dict):
                 continue
             for node, raw_update in event.items():
-                update = raw_update if isinstance(raw_update, dict) else {}
+                update = node_view(raw_update) if isinstance(raw_update, dict) else {}
                 checkpoint_state = merge_checkpoint_update(checkpoint_state, update)
                 recorder.record_graph_update({node: update})
                 checkpoint_status = _checkpoint_status(

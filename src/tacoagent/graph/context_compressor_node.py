@@ -239,6 +239,8 @@ def context_compressor_node(state: TacoGraphState) -> dict[str, Any]:
 
 
 def context_compressor_route(state: TacoGraphState) -> str:
+    from tacoagent.graph.state import node_view
+    state = node_view(state)
     if state.get("passed"):
         return "final"
     next_node = state.get("context_next_node", "verifier")

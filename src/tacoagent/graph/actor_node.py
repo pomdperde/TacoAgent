@@ -34,6 +34,7 @@ from tacoagent.graph.node_utils import (
     stream_model, stream_writer,
 )
 from tacoagent.graph.patch_status import inspect_workspace_patch
+from tacoagent.graph.verification_env import DockerCommandRunner
 from tacoagent.graph.state import TacoGraphState
 from tacoagent.memory import MemoryService
 from tacoagent.prompt.graph_prompt import ACTOR_PROMPT, LOOP_POLICY_PROMPT
@@ -175,6 +176,9 @@ def actor_node(state: TacoGraphState) -> dict[str, Any]:
     todos = deepcopy(state.get("todos", []))
     tools = build_tools(state) + [build_todo_update_tool(todos)]
     by_name = {tool.name: tool for tool in tools}
+    # SWE-bench 场景下本地仓库往往未构建扩展，命令必须放进官方镜像执行，
+    # 否则 actor 只能拿到 ModuleNotFoundError 之类的无效反馈。
+    docker_runner = DockerCommandRunner.from_state(state)
     payload = {
         "task": state.get("task", ""),
         "plan_summary": state.get("plan_summary", ""),
@@ -364,7 +368,13 @@ def actor_node(state: TacoGraphState) -> dict[str, Any]:
             else:
                 consecutive_policy_blocks = 0
                 bounded_args = _bound_tool_args(name, args, maximum_deadline=maximum_deadline)
-                result = invoke_tool(by_name.get(name), bounded_args)
+                if docker_runner is not None and name in {"command_run", "test_runner"}:
+                    result = docker_runner.run(
+                        str(bounded_args.get("command", "")),
+                        timeout=int(bounded_args.get("timeout_seconds", 60) or 60),
+                    )
+                else:
+                    result = invoke_tool(by_name.get(name), bounded_args)
                 if progress.record_tool_result(name, bounded_args, result):
                     turn_made_progress = True
                     if progress.last_result_productive:
@@ -436,6 +446,8 @@ def actor_node(state: TacoGraphState) -> dict[str, Any]:
         exit_reason = "turn_limit"
 
     patch_status = inspect_workspace_patch(runtime.workspace)
+    if docker_runner is not None:
+        docker_runner.close()
     actor_usage = {
         "tokens": tokens_used,
         "turns": turn_count,

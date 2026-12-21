@@ -110,3 +110,30 @@ with `python-dotenv` and returns `langchain_openai.ChatOpenAI`; `TACO_MODEL`
 defaults to `gpt-4o-mini`, and `TACO_BASE_URL` selects an OpenAI-compatible
 endpoint.
 # TacoAgent
+
+## Optional backends and evaluation runs
+
+Install the CLI with `python -m pip install -e .`. Add only the backends you
+use, for example `python -m pip install -e ".[memory,multilang,search]"`.
+The memory extra adds Mem0 and Qdrant, multilang adds tree-sitter grammars,
+and search adds Tavily. The default ChatOpenAI adapter uses langchain-openai,
+LangChain messages and python-dotenv.
+
+For offline replay, wrap a workflow in
+`with tacoagent.core.model.use_model_factory(factory):`. The factory receives
+the model name and keyword options. Return a client implementing invoke and
+stream, with message content and usage_metadata. Tool workflows additionally
+need bind_tools and LangChain-compatible tool calls and chunks.
+
+Graph inputs use a nested `context` mapping. Partial updates preserve sibling
+fields. memory_snapshot contains recalled memory layers, context_summary
+summarizes this run, and research_notes records specialist evidence.
+The workflow driver accepts legacy flat inputs and keeps flat event payloads.
+
+Run `python -m evals.run_workflow_comparison --handoff-ab` from the repository
+root with model access configured. The comparison runs the same examples in
+single-agent and multi-agent modes. Check event_types for actual handoffs
+and fallback responses before comparing scores. This compares entire workflows,
+including planner changes. Reports go to `evals/runs/<id>/comparison.json`.
+SWE-bench uses its run ID under the same root. Explicit output paths override
+defaults. Historical tracked results are left in place.

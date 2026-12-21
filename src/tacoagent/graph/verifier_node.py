@@ -18,9 +18,39 @@ from tacoagent.graph.verification_env import (
     run_docker_commands as _run_docker_commands,
     run_verification_commands as _run_verification_commands,
 )
-from tacoagent.graph.verification_feedback import build_verification_feedback
+from tacoagent.graph.verification_feedback import (
+    build_verification_feedback,
+    concise_command_evidence,
+)
 from tacoagent.memory import MemoryService
 from tacoagent.prompt.graph_prompt import VERIFIER_PROMPT
+
+
+def _required_failure_evidence(
+    results: list[dict[str, Any]],
+    required_commands: list[str],
+    *,
+    limit: int = 700,
+) -> str:
+    """Collect the concrete failure lines for the required target tests.
+
+    Only ``"tests still fail"`` without the actual exception leaves the next
+    attempt guessing; an ``ImportError`` or assertion diff is directly
+    actionable, so it must travel with the retry instruction.
+    """
+    blocks: list[str] = []
+    for result in results:
+        if result.get("status") == "passed":
+            continue
+        command = str(result.get("command", ""))
+        if not any(required in command for required in required_commands):
+            continue
+        evidence = concise_command_evidence(result, limit=350)
+        if evidence:
+            blocks.append(evidence)
+    if not blocks:
+        return ""
+    return "\n".join(blocks)[-limit:]
 
 
 def verifier_node(state: TacoGraphState) -> dict[str, Any]:
@@ -126,11 +156,15 @@ def verifier_node(state: TacoGraphState) -> dict[str, Any]:
     if patch_required and not patch_passed:
         last_error = "Create a focused implementation edit that resolves the issue; the current change is empty or contains only supporting artifacts."
     if required_commands and not required_passed:
-        last_error = (
-            "The required target tests must run and pass before finishing. "
-            + ("They were not executed. " if missing_required else "They still fail. ")
-            + "Reproduce and fix them with: " + " ; ".join(required_commands)
-        )
+        parts = ["The required target tests must run and pass before finishing."]
+        parts.append("They were not executed." if missing_required else "They still fail.")
+        if not missing_required:
+            evidence = _required_failure_evidence(command_results, required_commands)
+            if evidence:
+                # 失败断言必须随重试指令一起回去，否则下一轮只知道“还没过”。
+                parts.append("Observed failure:\n" + evidence)
+        parts.append("Reproduce and fix them with: " + " ; ".join(required_commands))
+        last_error = "\n".join(parts)
     checks = list(review.get("checks", []))
     feedback = build_verification_feedback(
         command_results,

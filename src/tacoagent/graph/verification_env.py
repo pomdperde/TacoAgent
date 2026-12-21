@@ -11,6 +11,7 @@ import re
 import shlex
 import subprocess
 import uuid
+import atexit
 from time import monotonic
 from typing import Any
 
@@ -121,24 +122,7 @@ def run_docker_commands(
             raise OSError(created.stderr or created.stdout or "docker create failed")
         subprocess.run(["docker", "start", container], check=True, capture_output=True, timeout=30)
         changed = inspect_workspace_patch(workspace).get("changed_files", [])
-        for relative in changed:
-            source = workspace / relative
-            destination = f"/testbed/{relative}"
-            if source.is_file():
-                parent = str(relative).replace("\\", "/").rsplit("/", 1)[0] if "/" in str(relative).replace("\\", "/") else "."
-                subprocess.run(
-                    ["docker", "exec", container, "mkdir", "-p", f"/testbed/{parent}"],
-                    check=True, capture_output=True, timeout=30,
-                )
-                subprocess.run(
-                    ["docker", "cp", str(source), f"{container}:{destination}"],
-                    check=True, capture_output=True, timeout=30,
-                )
-            else:
-                subprocess.run(
-                    ["docker", "exec", container, "bash", "-lc", f"rm -f {shlex.quote(destination)}"],
-                    check=True, capture_output=True, timeout=30,
-                )
+        _sync_workspace_changes(container, changed, workspace)
         completed = subprocess.run(
             ["docker", "exec", container, "bash", "-lc", script],
             capture_output=True, text=True, encoding="utf-8",
@@ -178,3 +162,112 @@ def run_docker_commands(
         "stdout": str(raw["stdout"]),
         "stderr": str(raw["stderr"]),
     }
+
+
+def _sync_workspace_changes(container: str, changed: list[str], workspace: Any) -> None:
+    """Copy only the files the agent actually changed into the container."""
+    for relative in changed:
+        source = workspace / relative
+        destination = f"/testbed/{relative}"
+        if source.is_file():
+            parent = str(relative).replace("\\", "/").rsplit("/", 1)[0] if "/" in str(relative).replace("\\", "/") else "."
+            subprocess.run(
+                ["docker", "exec", container, "mkdir", "-p", f"/testbed/{parent}"],
+                check=True, capture_output=True, timeout=30,
+            )
+            subprocess.run(
+                ["docker", "cp", str(source), f"{container}:{destination}"],
+                check=True, capture_output=True, timeout=30,
+            )
+        else:
+            subprocess.run(
+                ["docker", "exec", container, "bash", "-lc", f"rm -f {shlex.quote(destination)}"],
+                check=True, capture_output=True, timeout=30,
+            )
+
+
+class DockerCommandRunner:
+    """Reuse one official SWE-bench container for the actor's shell commands.
+
+    The official image already ships an editable install of the repository, so
+    syncing the changed files is enough — no rebuild or reinstall per command.
+    """
+
+    def __init__(self, image: str, workspace: Any) -> None:
+        self.image = image
+        self.workspace = workspace.resolve()
+        slug = re.sub(r"[^a-zA-Z0-9_.-]+", "-", self.workspace.name)[:48]
+        self.container = f"taco-actor-{slug}-{uuid.uuid4().hex[:8]}"
+        self._started = False
+        self._closed = False
+
+    @classmethod
+    def from_state(cls, state: TacoGraphState) -> "DockerCommandRunner | None":
+        image = str(state.get("verification_docker_image", "")).strip()
+        if not image:
+            return None
+        return cls(image, require_runtime(state).workspace)
+
+    def start(self) -> None:
+        if self._started or self._closed:
+            return
+        created = subprocess.run(
+            ["docker", "create", "--name", self.container, "--workdir", "/testbed",
+             self.image, "sleep", "infinity"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120,
+        )
+        if created.returncode:
+            raise OSError(created.stderr or created.stdout or "docker create failed")
+        subprocess.run(["docker", "start", self.container], check=True, capture_output=True, timeout=60)
+        self._started = True
+        # 进程异常退出时也回收容器，避免评测机积累垃圾容器。
+        atexit.register(self.close)
+
+    def run(self, command: str, *, timeout: int = 60) -> dict[str, Any]:
+        command = str(command or "").strip()
+        if not command:
+            return {"ok": False, "status": "failed", "category": "command_failed",
+                    "command": command, "stdout": "", "stderr": "empty command", "exit_code": None}
+        try:
+            self.start()
+            changed = inspect_workspace_patch(self.workspace).get("changed_files", [])
+            _sync_workspace_changes(self.container, changed, self.workspace)
+            script = (
+                "source /opt/miniconda3/bin/activate && conda activate testbed && "
+                f"cd /testbed && {command}"
+            )
+            completed = subprocess.run(
+                ["docker", "exec", self.container, "bash", "-lc", script],
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout,
+            )
+            raw = {"ok": completed.returncode == 0, "exit_code": completed.returncode,
+                   "stdout": completed.stdout, "stderr": completed.stderr, "timed_out": False}
+        except subprocess.TimeoutExpired as exc:
+            raw = {"ok": False, "exit_code": None, "stdout": exc.stdout or "",
+                   "stderr": exc.stderr or "", "timed_out": True}
+        except (OSError, subprocess.SubprocessError) as exc:
+            raw = {"ok": False, "exit_code": None, "stdout": "", "stderr": str(exc), "timed_out": False}
+        status, category = classify_verification(raw)
+        return {
+            "command": command,
+            "environment": "swebench-docker",
+            "docker_image": self.image,
+            "ok": bool(raw["ok"]),
+            "status": status,
+            "category": category,
+            "exit_code": raw["exit_code"],
+            "stdout": str(raw["stdout"]),
+            "stderr": str(raw["stderr"]),
+            "timed_out": bool(raw["timed_out"]),
+        }
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        if not self._started:
+            return
+        try:
+            subprocess.run(["docker", "rm", "-f", self.container], capture_output=True, timeout=30)
+        except (OSError, subprocess.SubprocessError):
+            pass

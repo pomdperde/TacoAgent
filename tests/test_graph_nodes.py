@@ -655,6 +655,34 @@ class GraphNodeTests(unittest.TestCase):
         self.assertFalse(result["passed"])
         self.assertEqual(result["verification_status"], "failed")
 
+    def test_verifier_target_failure_injects_failure_evidence(self) -> None:
+        command = "python -m pytest 'a.py::test_x' -q"
+        with tempfile.TemporaryDirectory() as directory, patch(
+            "tacoagent.graph.verifier_node._run_verification_commands",
+            return_value=[{
+                "command": command, "ok": False, "status": "failed",
+                "category": "command_failed", "exit_code": 1,
+                "stdout": (
+                    "ImportError while loading conftest 'a.py'.\n"
+                    "E   ImportError: cannot import name 'NdarrayMixin'\n"
+                    "FAILED a.py::test_x"
+                ),
+                "stderr": "",
+            }],
+        ), patch("tacoagent.graph.verifier_node.create_model") as create:
+            result = verifier_node({
+                "runtime": RuntimeState(directory),
+                "target_test_commands": [command],
+            })
+
+        create.assert_not_called()
+        self.assertFalse(result["passed"])
+        self.assertIn("cannot import name 'NdarrayMixin'", result["last_error"])
+        self.assertIn(
+            "cannot import name 'NdarrayMixin'",
+            result["verification_feedback"]["recommended_instruction"],
+        )
+
     def test_verifier_target_pass_does_not_need_model_approval(self) -> None:
         command = "python -m pytest 'a.py::test_x' -q"
         review = AIMessage(

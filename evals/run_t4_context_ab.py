@@ -6,6 +6,7 @@ long-horizon coding trajectory with bulky tool outputs.
 
 from __future__ import annotations
 
+from uuid import uuid4
 import argparse
 import json
 import random
@@ -235,7 +236,7 @@ def main() -> None:
     parser.add_argument("--token-limit", type=int, default=400_000, help="context window limit")
     parser.add_argument("--ratio", type=float, default=0.65, help="soft threshold ratio")
     parser.add_argument("--seed", type=int, default=42, help="random seed")
-    parser.add_argument("--output", type=str, default="evals/results/t4_ab_latest.json", help="output path")
+    parser.add_argument("--output", type=str, default=f"evals/runs/{uuid4().hex}/t4_ab_latest.json", help="output path")
     args = parser.parse_args()
 
     soft_threshold = int(args.token_limit * args.ratio)

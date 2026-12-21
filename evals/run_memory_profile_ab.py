@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from uuid import uuid4
 import argparse
 import json
 import tempfile
@@ -198,7 +199,7 @@ def run_benchmark(*, repeats: int = 100) -> dict[str, Any]:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repeats", type=int, default=100)
-    parser.add_argument("--output", default="evals/results/memory_profile_ab_latest.json")
+    parser.add_argument("--output", default=f"evals/runs/{uuid4().hex}/memory_profile_ab_latest.json")
     args = parser.parse_args()
     if args.repeats <= 0:
         raise SystemExit("--repeats must be greater than zero")
