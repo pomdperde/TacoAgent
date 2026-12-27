@@ -199,6 +199,7 @@ def stream_session_events(
     user_channel: Any = None,
     approval_mode: str = "inline",
     approval_handler: Any = None,
+    force_workflow: bool = False,
 ) -> Iterator[dict[str, Any]]:
     """Dispatch a persistent turn to any of TacoAgent's workflow modes."""
     if (user_id is None) != (session_id is None):
@@ -216,6 +217,7 @@ def stream_session_events(
             "user_channel": user_channel,
             "approval_mode": approval_mode,
             "approval_handler": approval_handler,
+            "force_workflow": force_workflow,
         }
     elif mode == "react":
         from tacoagent.workflow.react_workflow import stream_react_workflow_events
@@ -225,6 +227,7 @@ def stream_session_events(
             "max_loops": max_attempts,
             "approval_mode": approval_mode,
             "approval_handler": approval_handler,
+            "force_workflow": force_workflow,
         }
     elif mode in {"single-agent", "graph"}:
         from tacoagent.workflow.single_agent_workflow import stream_workflow_events
@@ -235,6 +238,7 @@ def stream_session_events(
             "user_channel": user_channel,
             "approval_mode": approval_mode,
             "approval_handler": approval_handler,
+            "force_workflow": force_workflow,
         }
     else:
         raise ValueError(f"Unknown workflow mode: {workflow_mode}")

@@ -74,6 +74,7 @@ EVENT_TYPES = {
     "session_saved": "session/saved",
     "task_memory_saved": "memory/task-saved",
     "workflow_error": "workflow/error",
+    "orchestration_config": "workflow/config",
     "checkpoint_saved": "session/checkpoint",
     "checkpoint_resumed": "session/resume",
     "provider_wait": "llm/wait",

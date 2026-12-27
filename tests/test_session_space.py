@@ -7,8 +7,60 @@ from unittest.mock import patch
 from pathlib import Path
 
 from tacoagent.core.session import SessionManager
-from tacoagent.core.session_space import SessionSpace, SessionBusyError, workspace_lease
+from tacoagent.core.session_space import (
+    SessionBusyError,
+    SessionSpace,
+    _publish_staging,
+    workspace_lease,
+)
 from tacoagent.workflow.session_workflow import run_session_event_stream, stream_session_events
+
+
+class PublishStagingTests(unittest.TestCase):
+    """Windows scanners briefly lock the copied tree; publishing must survive."""
+
+    def _staging(self, root: Path) -> Path:
+        staging = root / ".creating-x"
+        (staging / "workspace").mkdir(parents=True)
+        (staging / "workspace" / "code.py").write_text("x", encoding="utf-8")
+        (staging / "owner.json").write_text("{}", encoding="utf-8")
+        return staging
+
+    def test_retries_transient_permission_errors(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            staging = self._staging(root)
+            target = root / "session"
+            real_rename = Path.rename
+            calls = []
+
+            def flaky(path_self, destination):
+                calls.append(destination)
+                if len(calls) <= 2:
+                    raise PermissionError(13, "Access is denied")
+                return real_rename(path_self, destination)
+
+            with patch.object(Path, "rename", flaky):
+                _publish_staging(staging, target, attempts=3, backoff=0.01)
+
+            self.assertEqual(len(calls), 3)
+            self.assertTrue((target / "workspace" / "code.py").is_file())
+            self.assertFalse(staging.exists())
+
+    def test_falls_back_to_copy_when_the_lock_persists(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            staging = self._staging(root)
+            target = root / "session"
+
+            with patch.object(
+                Path, "rename", side_effect=PermissionError(13, "Access is denied")
+            ):
+                _publish_staging(staging, target, attempts=2, backoff=0.01)
+
+            self.assertTrue((target / "workspace" / "code.py").is_file())
+            self.assertTrue((target / "owner.json").is_file())
+            self.assertFalse(staging.exists())
 
 
 class SessionSpaceTests(unittest.TestCase):

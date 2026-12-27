@@ -10,6 +10,7 @@ from langchain_core.messages import HumanMessage, SystemMessage
 
 from tacoagent.core.provider import ProviderClient
 from tacoagent.graph.node_utils import build_todo_write_tool, model_usage_event, stream_writer
+from tacoagent.graph.planner_budget import planner_budget_mode, planner_window
 from tacoagent.graph.planner_support import execute_plan_call, plan_state_update, prepare_planner
 from tacoagent.graph.state import TacoGraphState
 
@@ -21,6 +22,8 @@ with plan_summary, todos, acceptance_criteria, and verification_commands.
 Plan around observable behavior and the complete call path, including input,
 implementation, output, error behavior, and adjacent regression risk. Prefer
 the project's native test or check commands discovered from its configuration.
+The `repository` input already lists detected config files, test directories and
+the project's own test command: reuse that command instead of inventing one.
 Treat test paths, test names, reproductions, and exact expected values quoted in
 the task as primary evidence. Put the narrowest such existing test first in
 verification_commands; never guess a similarly named test file. Do not plan edits
@@ -28,10 +31,11 @@ to tests, fixtures, snapshots, or test configuration for benchmark bug fixes.
 """
 
 
-def _provider_timeout(hard_budget_seconds: float) -> float:
-    """Leave 40% of the wall-clock budget for startup and clean shutdown."""
+def _provider_timeout(hard_budget_seconds: float, ratio: float = 0.6) -> float:
+    """Leave part of the window for process start and clean shutdown."""
     budget = max(1.0, float(hard_budget_seconds))
-    return max(1.0, min(budget * 0.6, budget - 0.25))
+    ratio = min(0.9, max(0.1, float(ratio)))
+    return max(1.0, min(budget * ratio, budget - 0.25))
 
 
 def _planner_model_worker(
@@ -88,8 +92,13 @@ def _run_with_hard_deadline(
             process.join(0.5)
 
 
-def _fallback_plan(task: str, *, reason: str) -> dict[str, Any]:
+def _fallback_plan(
+    task: str, *, reason: str, repository: dict[str, Any] | None = None
+) -> dict[str, Any]:
     task_hint = " ".join(task.split())[:240]
+    # A plan without a command leaves the verifier with nothing to execute, so
+    # borrow the repository's own detected test command when there is one.
+    detected = list((repository or {}).get("test_commands") or [])[:1]
     return {
         "plan_summary": (
             "Minimal fallback plan: locate the reported behavior, make one focused "
@@ -119,7 +128,7 @@ def _fallback_plan(task: str, *, reason: str) -> dict[str, Any]:
             "The reported behavior is corrected by a focused production-code patch.",
             "One smallest relevant regression check is executed when the environment permits.",
         ],
-        "verification_commands": [],
+        "verification_commands": detected,
     }
 
 
@@ -131,9 +140,19 @@ def single_agent_planner_node(state: TacoGraphState) -> dict[str, Any]:
     # Planner's configured budget is a soft allocation used for the single
     # provider request. The subprocess is only terminated at the shared
     # instance deadline, so unused Planner time is automatically available to
-    # Actor and Verifier.
-    soft_budget = min(preferred_budget, max(1.0, instance_remaining * 0.25))
-    provider_timeout = _provider_timeout(soft_budget)
+    # Actor and Verifier. The share follows the task's complexity instead of a
+    # fixed 25%, so small tasks fail over to the fallback plan sooner.
+    budget_mode = planner_budget_mode(
+        task_length=len(str(state.get("task", ""))),
+        has_target_commands=bool(state.get("target_test_commands")),
+        has_existing_plan=bool(state.get("plan_summary")),
+    )
+    soft_budget, request_ratio = planner_window(
+        instance_remaining=instance_remaining,
+        preferred_budget=preferred_budget,
+        mode=budget_mode,
+    )
+    provider_timeout = _provider_timeout(soft_budget, request_ratio)
     writer = stream_writer()
     writer({
         "type": "planner_budget_start",
@@ -142,6 +161,8 @@ def single_agent_planner_node(state: TacoGraphState) -> dict[str, Any]:
         "instance_remaining_seconds": round(instance_remaining, 3),
         "provider_timeout_seconds": provider_timeout,
         "provider_max_retries": 0,
+        "budget_mode": budget_mode,
+        "request_ratio": request_ratio,
     })
     started = monotonic()
     status, payload = _run_with_hard_deadline(
@@ -164,6 +185,7 @@ def single_agent_planner_node(state: TacoGraphState) -> dict[str, Any]:
             return plan_state_update(
                 execute_plan_call(build_todo_write_tool(), calls),
                 next_node="actor",
+                repository=planner_input.get("repository"),
             )
         except Exception as exc:
             status, payload = "invalid_plan", f"{type(exc).__name__}: {exc}"
@@ -177,6 +199,11 @@ def single_agent_planner_node(state: TacoGraphState) -> dict[str, Any]:
         "elapsed_seconds": elapsed,
     })
     return plan_state_update(
-        _fallback_plan(state.get("task", ""), reason=reason),
+        _fallback_plan(
+            state.get("task", ""),
+            reason=reason,
+            repository=planner_input.get("repository"),
+        ),
         next_node="actor",
+        repository=planner_input.get("repository"),
     )

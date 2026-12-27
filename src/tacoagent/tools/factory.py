@@ -93,11 +93,13 @@ def _default_registry(
     *,
     approval_mode: str = "inline",
     approval_handler: Callable[[ApprovalRequest], ApprovalDecision | bool] | None = None,
+    approved_commands: frozenset[str] | None = None,
 ) -> ToolRegistry:
     command_run_tool = CommandRunTool(
         sandbox,
         approval_mode=approval_mode,
         approval_handler=approval_handler,
+        approved_commands=approved_commands,
     )
     return build_tool_registry(
         [
@@ -124,6 +126,7 @@ def build_structured_tools(
     registry: ToolRegistry | None = None,
     approval_mode: str = "inline",
     approval_handler: Callable[[ApprovalRequest], ApprovalDecision | bool] | None = None,
+    approved_commands: frozenset[str] | None = None,
 ) -> list[StructuredTool]:
     """Create model-bindable tools without bypassing safety or audit layers."""
     sandbox = workspace if isinstance(workspace, WorkspaceSandbox) else WorkspaceSandbox(workspace)
@@ -131,6 +134,7 @@ def build_structured_tools(
         sandbox,
         approval_mode=approval_mode,
         approval_handler=approval_handler,
+        approved_commands=approved_commands,
     )
 
     def list_workspace_files(limit: int = 50):
@@ -265,6 +269,7 @@ def create_tools(
     registry: ToolRegistry | None = None,
     approval_mode: str = "inline",
     approval_handler: Callable[[ApprovalRequest], ApprovalDecision | bool] | None = None,
+    approved_commands: frozenset[str] | None = None,
 ) -> list[StructuredTool]:
     """Compatibility alias for callers that prefer a concise factory name."""
     return build_structured_tools(
@@ -273,4 +278,5 @@ def create_tools(
         registry=registry,
         approval_mode=approval_mode,
         approval_handler=approval_handler,
+        approved_commands=approved_commands,
     )

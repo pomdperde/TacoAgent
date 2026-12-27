@@ -1,168 +1,50 @@
 from __future__ import annotations
 
 from pathlib import Path
-from tacoagent.graph.state import node_view, pack_context
-from typing import Any, Callable, Iterator
-from time import perf_counter
 from time import monotonic
+from typing import Any, Iterator
 
 from langchain_core.messages import HumanMessage
-from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 
 from tacoagent.graph.actor_node import actor_node
-from tacoagent.graph.context_compressor_node import context_compressor_node, context_compressor_route
-from tacoagent.graph.context_monitor_node import context_monitor_node, context_monitor_route
+from tacoagent.graph.context_compressor_node import context_compressor_node
+from tacoagent.graph.context_monitor_node import context_monitor_node
+from tacoagent.graph.entry_nodes import chat_responder_node, intent_router_node
 from tacoagent.graph.final_node import final_node
-from tacoagent.graph.verifier_node import verifier_node, verifier_route
+from tacoagent.graph.orchestration_config import OrchestrationConfig
+from tacoagent.graph.routing import actor_route
+from tacoagent.graph.saver import process_checkpointer
 from tacoagent.graph.single_agent_planner_node import single_agent_planner_node
 from tacoagent.graph.state import TacoGraphState
-from tacoagent.workflow.graph_failure import handle_node_error, workflow_failure_node
+from tacoagent.graph.verifier_node import verifier_node
+from tacoagent.workflow.builder import SINGLE_AGENT_TOPOLOGY, build_graph
 from tacoagent.workflow.driver import prepare_workflow_run, stream_graph_workflow
-from tacoagent.core.trace import trace_now
-from tacoagent.graph.entry_nodes import chat_responder_node, intent_route_fn, intent_router_node
+
+__all__ = ["actor_route", "build_workflow", "stream_workflow_events"]
 
 
-def _node_instruction(name: str, state: TacoGraphState) -> str:
-    if name in {"single_agent_planner", "multi_agent_supervisor"}:
-        return str(state.get("last_error") or state.get("task", ""))
-    if name == "actor":
-        return str(state.get("plan_summary", ""))
-    if name == "verifier":
-        return str(
-            state.get("last_actor_summary")
-            or "; ".join(state.get("verification_commands", []))
-        )
-    if name == "context_monitor":
-        return "Estimate context tokens and select the next graph node."
-    if name == "context_compressor":
-        return "Compress graph messages and durable task context."
-    if name == "final":
-        return "Format the terminal task and verification result."
-    return str(state.get("task", ""))
-
-
-def _observed_node(
-    name: str, node: Callable[[TacoGraphState], dict[str, Any]]
-) -> Callable[[TacoGraphState], dict[str, Any]]:
-    """Wrap a graph node with real-time lifecycle output events."""
-    def observed(state: TacoGraphState) -> dict[str, Any]:
-        try:
-            from langgraph.config import get_stream_writer
-
-            writer = get_stream_writer()
-        except Exception:
-            writer = lambda _event: None
-        started_at = trace_now()
-        started = perf_counter()
-        state = node_view(state)
-        instruction = _node_instruction(name, state)
-        writer(
-            {
-                "type": "node_start",
-                "node": name,
-                "started_at": started_at,
-                "task_goal": state.get("task", ""),
-                "input_instruction": instruction,
-                "task_status": "running",
-            }
-        )
-        try:
-            output = node(state)
-        except Exception as exc:
-            writer(
-                {
-                    "type": "node_output",
-                    "node": name,
-                    "started_at": started_at,
-                    "ended_at": trace_now(),
-                    "duration_ms": round((perf_counter() - started) * 1000, 3),
-                    "task_goal": state.get("task", ""),
-                    "input_instruction": instruction,
-                    "return_result": {"error": f"{type(exc).__name__}: {exc}"},
-                    "task_status": "failed",
-                }
-            )
-            raise
-        writer(
-            {
-                "type": "node_output",
-                "node": name,
-                "started_at": started_at,
-                "ended_at": trace_now(),
-                "duration_ms": round((perf_counter() - started) * 1000, 3),
-                "task_goal": state.get("task", ""),
-                "input_instruction": instruction,
-                "return_result": output,
-                "output": output,
-                "task_status": "completed",
-            }
-        )
-        return pack_context(output)
-
-    return observed
-
-
-def actor_route(state: TacoGraphState) -> str:
-    """After a mid-run user steer, re-plan instead of verifying stale work."""
-    return "replan" if state.get("plan_superseded") else "verify"
-
-
-def build_workflow() -> CompiledStateGraph:
+def build_workflow(
+    *,
+    checkpointer: Any = None,
+    include_approval: bool = False,
+) -> CompiledStateGraph:
     """Build TacoAgent's default single-agent graph workflow."""
-    graph = StateGraph(TacoGraphState)
-    graph.set_node_defaults(error_handler=handle_node_error)
-    graph.add_node("workflow_failure", workflow_failure_node, error_handler=None)
-    graph.add_edge("workflow_failure", END)
-
-    graph.add_node("intent_router", _observed_node("intent_router", intent_router_node))
-    graph.add_node("chat_responder", _observed_node("chat_responder", chat_responder_node))
-    graph.add_node(
-        "single_agent_planner",
-        _observed_node("single_agent_planner", single_agent_planner_node),
-    )
-    graph.add_node("actor", _observed_node("actor", actor_node))
-    graph.add_node("context_monitor", _observed_node("context_monitor", context_monitor_node))
-    graph.add_node("context_compressor", _observed_node("context_compressor", context_compressor_node))
-    graph.add_node("verifier", _observed_node("verifier", verifier_node))
-    graph.add_node("final", _observed_node("final", final_node))
-
-    graph.add_edge(START, "intent_router")
-    graph.add_conditional_edges(
-        "intent_router",
-        intent_route_fn,
-        {"chat": "chat_responder", "workflow": "single_agent_planner"},
-    )
-    graph.add_edge("chat_responder", END)
-    graph.add_edge("single_agent_planner", "context_monitor")
-    graph.add_conditional_edges(
-        "context_monitor",
-        context_monitor_route,
+    return build_graph(
+        SINGLE_AGENT_TOPOLOGY,
         {
-            "context_compressor": "context_compressor",
-            "actor": "actor",
-            "verifier": "verifier",
-            "final": "final",
+            "intent_router": intent_router_node,
+            "chat_responder": chat_responder_node,
+            "single_agent_planner": single_agent_planner_node,
+            "actor": actor_node,
+            "context_monitor": context_monitor_node,
+            "context_compressor": context_compressor_node,
+            "verifier": verifier_node,
+            "final": final_node,
         },
+        checkpointer=checkpointer,
+        include_approval=include_approval,
     )
-    graph.add_conditional_edges(
-        "context_compressor",
-        context_compressor_route,
-        {"actor": "actor", "verifier": "verifier", "final": "final"},
-    )
-    graph.add_conditional_edges(
-        "actor",
-        actor_route,
-        {"replan": "single_agent_planner", "verify": "verifier"},
-    )
-    graph.add_conditional_edges(
-        "verifier",
-        verifier_route,
-        {"actor": "actor", "final": "final"},
-    )
-    graph.add_edge("final", END)
-
-    return graph.compile()
 
 
 def _translate_event(node: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -244,6 +126,14 @@ def stream_workflow_events(
     if memory_profile_mode not in {"node-trimmed", "legacy-uniform"}:
         raise ValueError("memory_profile_mode must be node-trimmed or legacy-uniform")
 
+    orchestration = OrchestrationConfig(
+        max_attempts=max_attempts,
+        context_token_limit=context_token_limit,
+        context_reserve_tokens=context_reserve_tokens,
+        context_compression_ratio=context_compression_ratio,
+        context_keep_recent_tokens=context_keep_recent_tokens,
+    )
+    suspending = approval_mode == "interrupt"
     runtime, recorder, checkpoint = prepare_workflow_run(
         workspace,
         task,
@@ -269,10 +159,11 @@ def stream_workflow_events(
         "actor_provider_timeout_seconds": actor_provider_timeout_seconds,
         "actor_token_budget": actor_token_budget,
         "actor_max_turns": actor_max_turns,
-
-        "actor_convergence_limit": 4,
-        "actor_no_progress_turn_limit": 2,
-        "actor_finalize_reserve_seconds": max(15, min(60, actor_time_budget_seconds // 10)),
+        "actor_convergence_limit": orchestration.actor_convergence_limit,
+        "actor_no_progress_turn_limit": orchestration.actor_no_progress_turn_limit,
+        "actor_finalize_reserve_seconds": orchestration.actor_finalize_reserve_seconds(
+            actor_time_budget_seconds
+        ),
         "verifier_time_budget_seconds": verifier_time_budget_seconds,
         "run_deadline_monotonic": monotonic() + max(1, total_time_budget_seconds),
         "verifier_reserve_seconds": verifier_time_budget_seconds,
@@ -294,8 +185,13 @@ def stream_workflow_events(
         inputs=inputs,
         recorder=recorder,
         checkpoint=checkpoint,
-        graph=build_workflow(),
+        graph=build_workflow(
+            checkpointer=process_checkpointer() if suspending else None,
+            include_approval=suspending,
+        ),
         translate=_translate_event,
         completed_nodes={"chat_responder", "final"},
         failure_node="workflow_failure",
+        orchestration=orchestration,
+        thread_id=runtime.trace_id if suspending else "",
     )

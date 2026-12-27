@@ -11,6 +11,8 @@ from tacoagent.core.model import create_model
 from tacoagent.core.provider import ProviderClient
 from tacoagent.core.runtime import require_runtime
 from tacoagent.graph.node_utils import json_object, model_usage_event, stream_writer
+from tacoagent.graph.routing import verifier_route
+from tacoagent.graph.run_budget import RunBudget
 from tacoagent.graph.state import TacoGraphState
 from tacoagent.graph.patch_status import inspect_workspace_patch
 from tacoagent.graph.verification_env import (
@@ -56,16 +58,16 @@ def _required_failure_evidence(
 def verifier_node(state: TacoGraphState) -> dict[str, Any]:
     writer = stream_writer()
     memory = MemoryService.from_state(state).emit(writer, node="verifier")
-    configured_budget = max(1, int(state.get("verifier_time_budget_seconds", 120)))
-    run_deadline = float(state.get("run_deadline_monotonic", 0) or 0)
-    remaining_run = max(1, int(run_deadline - monotonic())) if run_deadline else configured_budget
-    # The configured value is a soft scheduling target. Verification may use
-    # time returned by earlier nodes; only the shared instance deadline is hard.
-    soft_budget = min(configured_budget, remaining_run)
-    deadline = run_deadline if run_deadline else monotonic() + remaining_run
+    budget = RunBudget.from_state(state)
+    soft_budget, remaining_run = budget.verifier_soft_budget()
+    # Verification only spends what the actor left behind; a retry never
+    # extends the instance deadline. The decision is logged, not implied.
+    deadline = budget.run_deadline or (monotonic() + remaining_run)
     writer({"type": "verifier_budget", "node": "verifier",
-            "soft_budget_seconds": soft_budget,
-            "remaining_run_seconds": remaining_run})
+            "soft_budget_seconds": round(soft_budget, 3),
+            "remaining_run_seconds": round(remaining_run, 3),
+            "deadline_extended": False,
+            "extension_policy": "reuse_actor_remainder"})
     command_results = _run_verification_commands(state, deadline=deadline)
     required_commands = [
         str(command).strip()
@@ -197,15 +199,4 @@ def verifier_node(state: TacoGraphState) -> dict[str, Any]:
         "last_error": last_error,
         "todos": todos,
         "patch_status": patch_status,
-        "context_next_node": "final" if passed else "actor",
     }
-
-
-def verifier_route(state: TacoGraphState) -> str:
-    if state.get("passed"):
-        return "final"
-    if state.get("verification_status") in {"blocked", "timed_out", "not_verified"}:
-        return "final"
-    if int(state.get("attempts", 0)) >= int(state.get("max_attempts", 3)):
-        return "final"
-    return "actor"

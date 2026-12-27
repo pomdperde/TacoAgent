@@ -11,11 +11,36 @@ import json
 import os
 import stat
 import tempfile
+import time
+from collections.abc import Callable
 from pathlib import Path
 from uuid import UUID, uuid4
 
 from tacoagent.core.session_space import workspace_lease
 from tacoagent.core.workspace import WorkspaceSandbox
+
+_ATOMIC_RETRY_ATTEMPTS = 6
+_ATOMIC_RETRY_BACKOFF_SECONDS = 0.05
+_ATOMIC_RETRY_BACKOFF_CAP_SECONDS = 0.8
+
+
+def _retry_permission_error(action: Callable[[], None]) -> None:
+    """Run one atomic file move again while a scanner briefly holds a handle.
+
+    Windows reports ``PermissionError`` (sharing violation) when antivirus or
+    the search indexer still has the just-written file open. The move is a
+    single syscall, so a retry cannot duplicate work.
+    """
+    delay = _ATOMIC_RETRY_BACKOFF_SECONDS
+    for attempt in range(_ATOMIC_RETRY_ATTEMPTS):
+        try:
+            action()
+            return
+        except PermissionError:
+            if attempt == _ATOMIC_RETRY_ATTEMPTS - 1:
+                raise
+            time.sleep(delay)
+            delay = min(delay * 2, _ATOMIC_RETRY_BACKOFF_CAP_SECONDS)
 
 
 class FileConflictError(RuntimeError):
@@ -71,9 +96,14 @@ class FileJournal:
                 json.dump(record, stream, ensure_ascii=False)
                 stream.flush()
                 os.fsync(stream.fileno())
-            os.replace(temporary, target)
+            _retry_permission_error(lambda: os.replace(temporary, target))
         finally:
-            Path(temporary).unlink(missing_ok=True)
+            try:
+                Path(temporary).unlink(missing_ok=True)
+            except OSError:
+                # A scanner may still hold the temp file; never mask the real
+                # failure (or the successful replace) with this cleanup.
+                pass
 
     def _install(self, path, data, mode):
         """Exclusively create ``path`` and never replace a concurrent writer.
@@ -112,7 +142,7 @@ class FileJournal:
         moved = False
         try:
             if expected is not None:
-                os.rename(path, captured)
+                _retry_permission_error(lambda: os.rename(path, captured))
                 moved = True
                 if version(captured)[1] != expected:
                     raise FileConflictError("File changed during the operation")

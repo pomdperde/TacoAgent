@@ -13,6 +13,7 @@ from tacoagent.graph.context_monitor_node import estimate_message_tokens, messag
 from tacoagent.graph.elision import elide_tool_messages
 from tacoagent.graph.handoff_gate import build_handoff_session_snapshot
 from tacoagent.graph.node_utils import json_object, model_usage_event, stream_writer
+from tacoagent.graph.routing import context_compressor_route
 from tacoagent.graph.state import TacoGraphState
 from tacoagent.memory import MemoryService, _short_text, _trim_handoffs
 from tacoagent.prompt.context_compression_prompt import CONTEXT_COMPRESSION_PROMPT
@@ -236,12 +237,3 @@ def context_compressor_node(state: TacoGraphState) -> dict[str, Any]:
         "handoff_session_snapshot": handoff_snapshot,
         "compression_events": list(state.get("compression_events", [])) + [event],
     }
-
-
-def context_compressor_route(state: TacoGraphState) -> str:
-    from tacoagent.graph.state import node_view
-    state = node_view(state)
-    if state.get("passed"):
-        return "final"
-    next_node = state.get("context_next_node", "verifier")
-    return next_node if next_node in {"actor", "verifier", "final"} else "verifier"

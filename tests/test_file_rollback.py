@@ -136,3 +136,43 @@ class FileRollbackTests(unittest.TestCase):
         path.write_text('user')
         self.assertFalse(restore_workspace_git(self.root, self.root, 'old-commit'))
         self.assertEqual(path.read_text(), 'user')
+
+    def test_journal_save_retries_transient_permission_error(self):
+        path = self.root / 'a'
+        path.write_text('old')
+        replace = os.replace
+        calls = []
+
+        def flaky(source, destination):
+            calls.append(destination)
+            if len(calls) <= 2:
+                raise PermissionError(13, 'Access is denied')
+            return replace(source, destination)
+
+        with patch('tacoagent.core.file_journal.os.replace', side_effect=flaky):
+            change_id = self.journal.change('a', b'old', b'new')
+
+        self.assertGreaterEqual(len(calls), 3)
+        self.assertEqual(path.read_text(), 'new')
+        self.assertTrue(FileJournal(self.root).rollback(change_id)['ok'])
+        self.assertEqual(path.read_text(), 'old')
+
+    def test_capture_rename_retries_transient_permission_error(self):
+        path = self.root / 'a'
+        path.write_text('old')
+        rename = os.rename
+        calls = []
+
+        def flaky(source, destination):
+            calls.append(destination)
+            if len(calls) <= 2:
+                raise PermissionError(13, 'Access is denied')
+            return rename(source, destination)
+
+        with patch('tacoagent.core.file_journal.os.rename', side_effect=flaky):
+            change_id = self.journal.change('a', b'old', b'new')
+
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(path.read_text(), 'new')
+        self.assertTrue(FileJournal(self.root).rollback(change_id)['ok'])
+        self.assertEqual(path.read_text(), 'old')

@@ -16,7 +16,8 @@ from .checkpoint import (
 from .trace import TraceRecorder, WorkflowEventRecorder, normalize_trace_mode
 from .agent import AgentResponse, TacoAgent
 from .model import DEFAULT_MODEL, create_model
-from .react import ACTOR_PROMPT, stream_agent_events
+from .react import stream_agent_events
+from tacoagent.prompt.graph_prompt import ACTOR_PROMPT
 from .runtime import RuntimeState
 from .session import (
     SessionManager,

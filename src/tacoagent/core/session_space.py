@@ -14,9 +14,54 @@ import json
 import os
 import shutil
 import tempfile
+import time
 from contextlib import contextmanager
 from pathlib import Path
 from uuid import UUID, uuid4
+
+
+_PUBLISH_ATTEMPTS = 6
+_PUBLISH_BACKOFF_SECONDS = 0.05
+_PUBLISH_BACKOFF_CAP_SECONDS = 0.8
+
+
+def _publish_staging(
+    staging: Path,
+    target: Path,
+    *,
+    attempts: int = _PUBLISH_ATTEMPTS,
+    backoff: float = _PUBLISH_BACKOFF_SECONDS,
+) -> None:
+    """Move a freshly copied session tree into place, retrying transient locks.
+
+    Real-time scanners (Windows Defender and friends) can briefly hold handles
+    on the just-copied tree, so the directory rename fails with
+    ``PermissionError`` even though this process owns every file. Retry with a
+    capped backoff. If the handle outlives every retry, publish by copying
+    instead: ``target`` is a brand-new session id, so no caller can reach it
+    before ``create()`` returns.
+    """
+    delay = backoff
+    last_error: PermissionError | None = None
+    for attempt in range(attempts):
+        try:
+            staging.rename(target)
+            return
+        except PermissionError as exc:
+            last_error = exc
+            if attempt == attempts - 1:
+                break
+            time.sleep(delay)
+            delay = min(delay * 2, _PUBLISH_BACKOFF_CAP_SECONDS)
+    if last_error is None or target.exists():
+        # A target that already exists must never be removed by a fallback.
+        raise last_error or PermissionError("Cannot publish the staged session")
+    try:
+        shutil.copytree(staging, target)
+    except BaseException:
+        shutil.rmtree(target, ignore_errors=True)
+        raise
+    shutil.rmtree(staging, ignore_errors=True)
 
 
 def _file_sha256(path: Path) -> str:
@@ -163,9 +208,11 @@ class SessionSpace:
                 (staging / "owner.json").write_text(json.dumps({
                     "user_id": self.user_id, "session_id": session_id,
                 }), encoding="utf-8")
-                staging.rename(self.root / session_id)
+                _publish_staging(staging, self.root / session_id)
             except BaseException:
-                shutil.rmtree(staging)
+                # Cleanup must never replace the real failure with a second
+                # PermissionError while a scanner still holds the staging tree.
+                shutil.rmtree(staging, ignore_errors=True)
                 raise
         return session_id, self.open(session_id)
 

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from copy import deepcopy
+from time import monotonic
 from typing import Any, Callable
 
 from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
@@ -11,6 +12,7 @@ from pydantic import BaseModel, Field
 from tacoagent.agents.code_agent import run_code_agent
 from tacoagent.agents.search_agent import run_search_agent
 from tacoagent.core.model import create_model
+from tacoagent.graph.actor_progress import ProgressDetector
 from tacoagent.graph.handoff_gate import (
     apply_auto_handoff,
     check_auto_handoff,
@@ -24,9 +26,13 @@ from tacoagent.graph.handoff_scope import (
 )
 from tacoagent.graph.node_utils import invoke_tool, stream_model, stream_writer
 from tacoagent.graph.planner_support import apply_plan_result, prepare_planner
+from tacoagent.graph.run_budget import RunBudget
 from tacoagent.graph.state import AgentHandoff, TacoGraphState
 from tacoagent.prompt.multi_agent_prompt import PLANNER_PROMPT
 
+# Keeps the supervisor's own loop from starving the rest of the run; the
+# instance deadline and the no-progress limit can end it earlier.
+SUPERVISOR_MAX_TURNS = 12
 
 Writer = Callable[[dict[str, Any]], None]
 
@@ -248,11 +254,33 @@ def multi_agent_supervisor_node(state: TacoGraphState) -> dict[str, Any]:
         SystemMessage(content=PLANNER_PROMPT),
         HumanMessage(content=json.dumps(planner_input, ensure_ascii=False, default=str)),
     ]
+    # The supervisor loop shares the run's budget instead of a bare turn count:
+    # the instance deadline can end it, and repeated identical handoffs count as
+    # no progress rather than silently burning the remaining turns.
+    budget = RunBudget.from_state(state)
+    max_turns = min(SUPERVISOR_MAX_TURNS, budget.actor_max_turns)
+    detector = ProgressDetector(no_progress_turn_limit=budget.no_progress_turn_limit)
+    deadline = budget.run_deadline
+    exit_reason = "turn_limit"
+    writer({
+        "type": "supervisor_budget",
+        "node": "multi_agent_supervisor",
+        "max_turns": max_turns,
+        "no_progress_turn_limit": budget.no_progress_turn_limit,
+        "deadline_set": bool(deadline),
+        "remaining_seconds": round(budget.remaining() or 0.0, 3),
+    })
     output_messages: list[Any] = []
     summary = ""
+    model_turns = 0
 
-    for _ in range(12):
+    for _ in range(max_turns):
+        if deadline and monotonic() >= deadline:
+            exit_reason = "instance_time_budget"
+            break
+        model_turns += 1
         steer = _take_steer(state)
+        made_progress = False
         if steer:
             writer({"type": "user_steer", "node": "multi_agent_supervisor", "content": steer})
             note = HumanMessage(content=(
@@ -261,12 +289,15 @@ def multi_agent_supervisor_node(state: TacoGraphState) -> dict[str, Any]:
             ))
             messages.append(note)
             output_messages.append(note)
+            # A steer is new information even when no tool runs this turn.
+            made_progress = True
         response = stream_model(agent, messages, writer, node="multi_agent_supervisor")
         messages.append(response)
         output_messages.append(response)
         summary = response.content if isinstance(response.content, str) else str(response.content)
         calls = getattr(response, "tool_calls", None) or []
         if not calls:
+            exit_reason = "natural_completion"
             break
         for call in calls:
             name = str(call.get("name", ""))
@@ -276,7 +307,9 @@ def multi_agent_supervisor_node(state: TacoGraphState) -> dict[str, Any]:
             result = invoke_tool(by_name.get(name), args)
             if name == todo_tool.name and isinstance(result, dict) and result.get("todos"):
                 plan_written = True
-                apply_plan_result(working, result)
+                apply_plan_result(
+                    working, result, repository=planner_input.get("repository")
+                )
             added = list(working.get("messages", []))[before_len:]
             output_messages.extend(added)
             tool_message = ToolMessage(
@@ -287,10 +320,24 @@ def multi_agent_supervisor_node(state: TacoGraphState) -> dict[str, Any]:
             messages.append(tool_message)
             output_messages.append(tool_message)
             writer({"type": "tool_result", "name": name, "result": result})
+            made_progress = detector.record_tool_result(name, args, result) or made_progress
             # auto_handoff 触发后 session_local_turn 重置，让下一个 specialist 的 scope 里
             # prior_handoff_summaries 看到 snapshot 内容
             if result.get("auto_handoff_triggered"):
                 session_local_turn = 0
+        detector.end_turn(made_progress)
+        if detector.limit_reached():
+            exit_reason = "no_progress"
+            break
+    writer({
+        "type": "supervisor_exit",
+        "node": "multi_agent_supervisor",
+        "reason": exit_reason,
+        "model_turns": model_turns,
+        "handoff_turns": turn_index,
+        "no_progress_turns": detector.no_progress_turns,
+        "remaining_seconds": round(budget.remaining() or 0.0, 3),
+    })
 
     return {
         "plan_summary": working.get("plan_summary", state.get("plan_summary", "")),

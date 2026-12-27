@@ -6,8 +6,12 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from tacoagent.core.runtime import current_runtime
+from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.types import Command
+
+from tacoagent.core.runtime import RuntimeState, bind_runtime, current_runtime
 from tacoagent.workflow.driver import prepare_workflow_run, stream_graph_workflow
+from tacoagent.workflow.multi_agent_workflow import build_multi_agent_workflow
 from tacoagent.workflow.single_agent_workflow import build_workflow, stream_workflow_events
 
 
@@ -222,6 +226,146 @@ class GraphWorkflowTests(unittest.TestCase):
             [record["data"]["node"] for record in node_records],
             starts,
         )
+
+
+class DynamicMultiAgentGraphTests(unittest.TestCase):
+    """The multi-agent profile chooses every hop at runtime (no static DAG)."""
+
+    def test_graph_declares_only_the_entry_edge(self) -> None:
+        graph = build_multi_agent_workflow()
+        self.assertEqual(set(graph.builder.edges), {("__start__", "intent_router")})
+        self.assertEqual(dict(graph.builder.branches), {})
+
+    def test_failed_verification_compresses_before_the_supervisor_retry(self) -> None:
+        visits: list[str] = []
+
+        def router(_state):
+            visits.append("intent_router")
+            return {"intent_route": "workflow"}
+
+        def supervisor(_state):
+            visits.append("multi_agent_supervisor")
+            return {"todos": [], "context_next_node": "verifier"}
+
+        def monitor(state):
+            visits.append("context_monitor")
+            return {
+                "context_should_compress": False,
+                "context_next_node": state.get("context_next_node", "verifier"),
+            }
+
+        def compressor(_state):
+            visits.append("context_compressor")
+            return {"context_should_compress": False}
+
+        def verifier(state):
+            visits.append("verifier")
+            attempts = int(state.get("attempts", 0)) + 1
+            return {
+                "passed": attempts >= 2,
+                "attempts": attempts,
+                "last_error": "fix the failing check" if attempts < 2 else "",
+            }
+
+        with (
+            patch("tacoagent.workflow.multi_agent_workflow.intent_router_node", router),
+            patch("tacoagent.workflow.multi_agent_workflow.multi_agent_supervisor_node", supervisor),
+            patch("tacoagent.workflow.multi_agent_workflow.context_monitor_node", monitor),
+            patch("tacoagent.workflow.multi_agent_workflow.context_compressor_node", compressor),
+            patch("tacoagent.workflow.multi_agent_workflow.verifier_node", verifier),
+        ):
+            result = build_multi_agent_workflow().invoke(
+                {"task": "test", "attempts": 0, "max_attempts": 3}
+            )
+
+        self.assertEqual(
+            visits,
+            [
+                "intent_router",
+                "multi_agent_supervisor",
+                "context_monitor",
+                "verifier",
+                "context_compressor",
+                "multi_agent_supervisor",
+                "context_monitor",
+                "verifier",
+            ],
+        )
+        self.assertTrue(result["passed"])
+        self.assertIn("completed and verified", result["final_answer"])
+
+    def test_chat_route_stops_before_the_supervisor(self) -> None:
+        visits: list[str] = []
+
+        def supervisor(_state):
+            visits.append("multi_agent_supervisor")
+            return {"todos": []}
+
+        with (
+            patch(
+                "tacoagent.workflow.multi_agent_workflow.intent_router_node",
+                lambda _state: {"intent_route": "chat", "intent_confidence": 1.0},
+            ),
+            patch(
+                "tacoagent.workflow.multi_agent_workflow.chat_responder_node",
+                lambda _state: {"final_answer": "hello there"},
+            ),
+            patch("tacoagent.workflow.multi_agent_workflow.multi_agent_supervisor_node", supervisor),
+        ):
+            result = build_multi_agent_workflow().invoke({"task": "hi", "max_attempts": 2})
+
+        self.assertEqual(visits, [])
+        self.assertEqual(result["final_answer"], "hello there")
+
+    def test_interrupt_mode_pauses_before_supervisor_hands_off(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            runtime = RuntimeState(directory, approval_mode="interrupt", trace_id="thread-approval")
+            config = {"configurable": {"thread_id": "thread-approval"}}
+            with (
+                bind_runtime(runtime),
+                patch(
+                    "tacoagent.workflow.multi_agent_workflow.intent_router_node",
+                    lambda _state: {"intent_route": "workflow", "intent_confidence": 1.0},
+                ),
+                patch(
+                    "tacoagent.workflow.multi_agent_workflow.multi_agent_supervisor_node",
+                    lambda _state: {
+                        "todos": [],
+                        "context_next_node": "verifier",
+                        "verification_commands": ["npm install react"],
+                    },
+                ),
+                patch(
+                    "tacoagent.workflow.multi_agent_workflow.context_monitor_node",
+                    lambda state: {
+                        "context_should_compress": False,
+                        "context_next_node": state.get("context_next_node", "verifier"),
+                    },
+                ),
+                patch(
+                    "tacoagent.workflow.multi_agent_workflow.verifier_node",
+                    lambda _state: {"passed": True, "attempts": 1},
+                ),
+            ):
+                graph = build_multi_agent_workflow(
+                    checkpointer=InMemorySaver(), include_approval=True
+                )
+                paused = [
+                    node
+                    for chunk in graph.stream({"task": "x", "max_attempts": 2}, config=config)
+                    for node in chunk
+                ]
+                self.assertIn("__interrupt__", paused)
+                self.assertEqual(graph.get_state(config).next, ("approval",))
+                resumed = [
+                    node
+                    for chunk in graph.stream(
+                        Command(resume={"approved": True}), config=config
+                    )
+                    for node in chunk
+                ]
+                self.assertIn("final", resumed)
+            self.assertTrue(graph.get_state(config).values["passed"])
 
 
 if __name__ == "__main__":

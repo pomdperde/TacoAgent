@@ -9,9 +9,16 @@ from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
 
 from tacoagent.core.model import create_model
 from tacoagent.core.runtime import require_runtime
+from tacoagent.graph.actor_policy import (
+    EDIT_TOOLS,
+    POLICY_REPROMPT_THRESHOLD,
+    _tool_calls_are_truncated,
+    _tool_policy_rejection,
+)
 from tacoagent.graph.node_utils import build_todo_update_tool, build_tools, stream_model
 from tacoagent.graph.patch_status import inspect_workspace_patch
 from tacoagent.graph.state import TacoGraphState, TodoItem
+from tacoagent.graph.tool_result_context import prompt_tool_result
 from tacoagent.memory import MemoryService
 from tacoagent.prompt.graph_prompt import CODE_AGENT_PROMPT
 
@@ -111,6 +118,8 @@ def run_code_agent(
     tokens_used = 0
     failed = False
     blockers: list[str] = []
+    consecutive_policy_blocks = 0
+    workspace = require_runtime(state).workspace
 
     loop_started = monotonic()
     for _ in range(max_loops):
@@ -128,36 +137,58 @@ def run_code_agent(
             call_event = {"type": "tool_call", "name": name, "args": args}
             emit(call_event)
             tool_events.append(call_event)
-            tool = tools_by_name.get(name)
-            try:
-                result: object = (
-                    {"ok": False, "error": f"Unknown tool: {name}"}
-                    if tool is None
-                    else tool.invoke(args)
-                )
-            except Exception as exc:
-                result = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
-            if name == todo_tool.name:
-                _persist_todos(state, todos)
-            if name in {"command_run", "test_runner"} and isinstance(result, dict):
-                actor_verification_results.append({
-                    "command": str(result.get("command") or args.get("command", "")),
-                    "ok": bool(result.get("ok", False)),
-                    "status": str(result.get("status") or (
-                        "passed" if result.get("ok") else "failed"
-                    )),
+            # Same pre-execution gate as the actor: a truncated response or a
+            # protected path never reaches the filesystem.
+            rejection = (
+                "Tool call was not executed because the model response was truncated."
+                if _tool_calls_are_truncated(response)
+                else _tool_policy_rejection(name, args)
+            )
+            if rejection:
+                consecutive_policy_blocks += 1
+                result: object = {"ok": False, "error": rejection, "policy_blocked": True}
+                emit({
+                    "type": "tool_policy_blocked", "node": "codeAgent", "tool": name,
+                    "args": args, "reason": rejection, "blocked_edit": name in EDIT_TOOLS,
                 })
+            else:
+                consecutive_policy_blocks = 0
+                tool = tools_by_name.get(name)
+                try:
+                    result = (
+                        {"ok": False, "error": f"Unknown tool: {name}"}
+                        if tool is None
+                        else tool.invoke(args)
+                    )
+                except Exception as exc:
+                    result = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+                if name == todo_tool.name:
+                    _persist_todos(state, todos)
+                if name in {"command_run", "test_runner"} and isinstance(result, dict):
+                    actor_verification_results.append({
+                        "command": str(result.get("command") or args.get("command", "")),
+                        "ok": bool(result.get("ok", False)),
+                        "status": str(result.get("status") or (
+                            "passed" if result.get("ok") else "failed"
+                        )),
+                    })
             result_event = {"type": "tool_result", "name": name, "result": result}
             emit(result_event)
             tool_events.append(result_event)
             messages.append(
                 ToolMessage(
-                    content=json.dumps(result, ensure_ascii=False, default=str),
+                    # Oversized results are indexed in task memory; only a
+                    # bounded preview is fed back to the model.
+                    content=json.dumps(
+                        prompt_tool_result(result, workspace=workspace, tool_name=name),
+                        ensure_ascii=False,
+                        default=str,
+                    ),
                     tool_call_id=str(call.get("id", f"call-{name}")),
                     name=name,
                 )
             )
-            patch_status = inspect_workspace_patch(require_runtime(state).workspace)
+            patch_status = inspect_workspace_patch(workspace)
             emit({"type": "patch_status", **patch_status})
             if isinstance(result, dict) and not result.get("ok") and result.get("policy_blocked"):
                 failed = True
@@ -169,6 +200,17 @@ def run_code_agent(
                 "list_workspace_files", "command_run", "explorer", "test_runner",
             }:
                 evidence_calls_after_change += 1
+        if consecutive_policy_blocks >= POLICY_REPROMPT_THRESHOLD:
+            messages.append(HumanMessage(content=(
+                "Repeated tool calls were blocked by hard policy. Re-issue complete "
+                "tool calls against production files only; tests, fixtures and test "
+                "configuration are immutable evidence."
+            )))
+            emit({
+                "type": "policy_reprompt", "node": "codeAgent",
+                "blocked_count": consecutive_policy_blocks,
+            })
+            consecutive_policy_blocks = 0
         if evidence_calls_after_change >= convergence_limit:
             messages.append(HumanMessage(content=(
                 "A meaningful implementation change exists. Stop broad exploration. "

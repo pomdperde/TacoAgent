@@ -6,12 +6,13 @@ within the 1.2 release series.
 
 ## Node failure handling
 
-Both `build_workflow()` and `build_multi_agent_workflow()` configure the native
-1.2 `set_node_defaults(error_handler=...)` API. A failed node supplies a
-`NodeError` to the shared handler, which returns a `Command` routing to
-`workflow_failure`. The terminal records the failed node, exception type and
-message in `workflow_error`, clears `passed`, and creates a failure answer.
-Normal successors do not run. The terminal has no error handler of its own.
+All three profiles are assembled by `workflow/builder.py` with the native 1.2
+`set_node_defaults(error_handler=...)` API (`react` intentionally keeps the
+defaults off). A failed node supplies a `NodeError` to the shared handler, which
+returns a `Command` routing to `workflow_failure`. The terminal records the
+failed node, exception type and message in `workflow_error`, clears `passed`,
+and creates a failure answer. Normal successors do not run. The terminal has no
+error handler of its own.
 
 Direct graph invocation returns that failed state. The public streaming
 wrappers emit a `workflow_error` event, record a failed trace, then raise
@@ -37,10 +38,14 @@ introduced in 1.1 and is supported by 1.2. Existing CLI events remain stable;
   model calls and tool operations. Wrapping them in `asyncio.to_thread` would
   not stop the worker from writing files after coroutine cancellation.
   Existing request, command and workflow budgets remain in effect.
-- `RunControl` drain/resume and `DeltaChannel` are not enabled. The graphs do
-  not yet have a durable checkpointer, and state includes a live `RuntimeState`
-  object. Durable recovery requires a separate serialization/context migration
-  and a strategy for reconciling checkpoint state with workspace side effects.
+- `RunControl` drain/resume and `DeltaChannel` are not enabled. `approval_mode="interrupt"`
+  compiles the graph with a process-wide `InMemorySaver` (see `graph/saver.py`)
+  and passes `thread_id`, which is enough for `interrupt()` plus an in-process
+  `Command(resume=...)`. A durable checkpointer is still not enabled: state
+  includes a live `RuntimeState` object, so durable recovery requires a separate
+  serialization/context migration and a strategy for reconciling checkpoint
+  state with workspace side effects. Cross-process recovery keeps using
+  `core/checkpoint.py`.
 
 References:
 - https://docs.langchain.com/oss/python/langgraph/fault-tolerance

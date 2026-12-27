@@ -20,7 +20,7 @@ from tacoagent.cli.workspace_view import (
 from tacoagent.core.approval import ApprovalDecision, ApprovalRequest
 from tacoagent.core.model import model_config_summary
 from tacoagent.core.user_channel import UserChannel
-from tacoagent.workflow import stream_session_events
+from tacoagent.workflow import resume_workflow_events, stream_session_events
 
 # Importing these modules registers their Typer commands on the shared app.
 from tacoagent.cli import memory_commands as _memory_commands  # noqa: F401
@@ -36,6 +36,22 @@ class WorkflowMode(str, Enum):
     REACT = "react"
 
 
+class ApprovalMode(str, Enum):
+    INLINE = "inline"
+    AUTO = "auto"
+    DENY = "deny"
+    INTERRUPT = "interrupt"
+
+
+APPROVAL_HELP = (
+    "高风险命令审批策略：inline（交互式询问）、auto（直接放行）、"
+    "deny（一律拒绝）、interrupt（在审批节点挂起，答复后在本进程内继续）。"
+)
+
+# A resumed run may pause again (e.g. after a re-plan); bound the round trips.
+MAX_APPROVAL_ROUNDS = 5
+
+
 @app.callback(invoke_without_command=True)
 def _entry(
     ctx: typer.Context,
@@ -49,6 +65,7 @@ def _entry(
             session=None,
             max_attempts=3,
             mode=WorkflowMode.MULTI_AGENT,
+            approval_mode=ApprovalMode.INLINE,
         )
 
 
@@ -62,6 +79,7 @@ def _run_and_render(
     *,
     approval_mode: str = "inline",
     approval_handler: Any = None,
+    force_workflow: bool = False,
 ) -> None:
     try:
         extra: dict = {}
@@ -74,12 +92,42 @@ def _run_and_render(
             max_attempts=max_attempts,
             approval_mode=approval_mode,
             approval_handler=approval_handler,
+            force_workflow=force_workflow,
             **extra,
         )
-        _render_events(events)
+        pending = _render_events(events)
+        # "interrupt" pauses inside the graph; the same process owns the
+        # in-memory checkpoint, so the answer is sent straight back to it.
+        for _ in range(MAX_APPROVAL_ROUNDS):
+            if pending is None:
+                break
+            pending = _render_events(
+                resume_workflow_events(
+                    workflow_mode.value,
+                    workspace=workspace,
+                    thread_id=str(pending.get("thread_id", "")),
+                    decision=_ask_interrupt_approval(pending.get("request") or {}),
+                    task=task,
+                    max_attempts=max_attempts,
+                )
+            )
     except Exception as exc:
         console.print(f"[bold red]TacoAgent failed:[/] {type(exc).__name__}: {exc}")
         raise typer.Exit(code=1) from exc
+
+
+def _ask_interrupt_approval(request: dict[str, Any]) -> dict[str, Any]:
+    """Collect the answer to a suspended approval request."""
+    if not sys.stdin.isatty():
+        return {
+            "approved": False,
+            "reason": "non-interactive session; rerun with --approval auto to allow",
+        }
+    approved = typer.confirm("是否放行上述命令？", default=False)
+    return {
+        "approved": approved,
+        "reason": "approved by user" if approved else "denied by user",
+    }
 
 
 @app.command()
@@ -113,8 +161,13 @@ def run(
             help="自动允许高风险命令（安装依赖、网络下载、启动服务等）。",
         ),
     ] = False,
+    approval: Annotated[
+        ApprovalMode,
+        typer.Option("--approval", help=APPROVAL_HELP),
+    ] = ApprovalMode.INLINE,
 ) -> None:
     """执行单个任务（默认在当前目录）。"""
+    mode = ApprovalMode.AUTO if approve else approval
     _run_and_render(
         task,
         workspace,
@@ -122,8 +175,11 @@ def run(
         workflow_mode,
         user,
         session,
-        approval_mode="inline",
-        approval_handler=_auto_approval if approve else _confirm_approval,
+        approval_mode=mode.value,
+        approval_handler=_confirm_approval if mode is ApprovalMode.INLINE else None,
+        # `run` is already an explicit task request: skip the intent-router model
+        # call and the "task was classified as chat" failure mode.
+        force_workflow=True,
     )
 
 
@@ -147,6 +203,10 @@ def chat(
             help="Agent mode for each turn: multi-agent or single-agent.",
         ),
     ] = WorkflowMode.MULTI_AGENT,
+    approval: Annotated[
+        ApprovalMode,
+        typer.Option("--approval", help=APPROVAL_HELP),
+    ] = ApprovalMode.INLINE,
 ) -> None:
     """在当前目录启动本地代码助手会话；/help 查看命令，/exit 退出。"""
     _chat_loop(
@@ -155,6 +215,7 @@ def chat(
         session=session,
         max_attempts=max_attempts,
         mode=workflow_mode,
+        approval_mode=approval,
     )
 
 
@@ -175,10 +236,6 @@ class _SessionApproval:
         return ApprovalDecision(False, "denied: run /approve on to allow risky commands")
 
 
-def _auto_approval(_request: ApprovalRequest) -> ApprovalDecision:
-    return ApprovalDecision(True, "approved by --approve")
-
-
 def _confirm_approval(request: ApprovalRequest) -> ApprovalDecision:
     console.print(
         f"[yellow]⚠ 高风险命令[/]（{request.risk_reason}）: [bold]{request.command}[/]"
@@ -196,6 +253,7 @@ def _chat_loop(
     session: str | None,
     max_attempts: int,
     mode: WorkflowMode,
+    approval_mode: ApprovalMode = ApprovalMode.INLINE,
 ) -> None:
     workspace_path = Path(workspace).expanduser().resolve()
     approval = _SessionApproval()
@@ -283,8 +341,8 @@ def _chat_loop(
                 mode,
                 user,
                 session,
-                approval_mode="inline",
-                approval_handler=approval,
+                approval_mode=approval_mode.value,
+                approval_handler=approval if approval_mode is ApprovalMode.INLINE else None,
             )
         except KeyboardInterrupt:
             console.print("\n[yellow]Turn interrupted — session state saved.[/]")
@@ -334,7 +392,8 @@ def _chat_help() -> None:
         "  /clear           归档当前会话并开始新会话\n"
         "  /new             创建隔离会话副本（需要 --user）\n"
         "  /exit            退出（Ctrl+D 亦可；Ctrl+C 取消当前回合）\n"
-        "其他输入会作为任务交给 Agent。运行中输入的文本会排队，依次执行。"
+        "其他输入会作为任务交给 Agent。运行中输入的文本会排队，依次执行。\n"
+        "启动参数 --approval inline|auto|deny|interrupt 控制高风险命令审批策略。"
     )
 
 

@@ -10,11 +10,11 @@
 | Multi-agent graph | `multi-agent` | Supervisor → Search/Code specialists → Verifier | 研究与实现职责分离，适合需要资料与多阶段协作的任务 | 委派成本高，状态合并和提示词质量更敏感 |
 | ReAct | `react` | 单个 ReAct 节点循环调用工具 | 结构简单、事件直接、启动成本低 | 没有独立 planner/verifier 闭环，容易耗尽循环而未落盘 |
 
-所有模式先经过 `intent_router`。普通对话进入 `chat_responder` 后结束；需要操作工作区的输入进入所选任务工作流。评测程序可用 `force_workflow=True` 跳过模型意图判断。
+所有模式先经过 `intent_router`。普通对话进入 `chat_responder` 后结束；需要操作工作区的输入进入所选任务工作流。评测程序可用 `force_workflow=True` 跳过模型意图判断——CLI 的 `taco run` 已经固定传该参数，只有 `taco chat` 才真的走意图分类。
 
 ## Single-agent graph
 
-构建入口：`build_workflow()`；事件入口：`stream_workflow_events()`。
+构建入口：`build_workflow()`；事件入口：`stream_workflow_events()`。拓扑声明在 `workflow/builder.py` 的 `SINGLE_AGENT_TOPOLOGY`；`approval_mode="interrupt"` 时会在 planner 与 context_monitor 之间插入 `approval` 节点（见「审批与中断」）。
 
 ```text
 START
@@ -42,6 +42,7 @@ context_monitor ──需要压缩──→ context_compressor
 - Verifier 使用只读工具检查真实工作区，同时执行验证命令。
 - 验证失败且未达到 `max_attempts` 时把结构化反馈作为 follow-up 送回 Actor，形成外层 reflection 闭环；初始 Planner 不重复运行。
 - Planner 下游和压缩后路由经过 context monitor；上下文过大时由 compressor 压缩并持久化历史摘要。
+- Planner 输入带 `repository` 只读探测（`graph/repo_probe.py`）：语言构成、配置文件、测试目录与项目自带的测试命令；计划未给验证命令时用探测到的第一条兜底，fallback 计划同样如此。
 - 默认 CLI 模式，适合实现、修复、测试、重构等需要明确验收的任务。
 
 Actor 与图共同构成两层状态机：
@@ -64,7 +65,7 @@ Actor 与图共同构成两层状态机：
 
 ## Multi-agent graph
 
-构建入口：`build_multi_agent_workflow()`；事件入口：`stream_multi_agent_workflow_events()`。
+构建入口：`build_multi_agent_workflow()`；事件入口：`stream_multi_agent_workflow_events()`。这是一张**动态图**：`MULTI_AGENT_DYNAMIC` 只声明节点集合和 `START → intent_router`，不声明任何节点间静态边；每个节点返回 `Command(goto=...)`，下一跳由 `routing.multi_agent_decisions()` 在运行时根据刚发布的状态决定。`interrupt` 模式下 supervisor 的下一跳改指 `approval`，再由 approval 进入 `context_monitor`。
 
 ```text
 START
@@ -83,7 +84,9 @@ verifier ←──────────────────────�
   │      │
 失败     通过/达到上限
   ↓      ↓
-supervisor  final → END
+context_compressor   final → END
+  ↓
+multi_agent_supervisor（压缩后重新规划下一轮）
 ```
 
 特点：
@@ -105,7 +108,7 @@ supervisor  final → END
 
 ## ReAct workflow
 
-构建入口：`build_react_workflow()`；事件入口：`stream_react_workflow_events()`。
+构建入口：`build_react_workflow()`；事件入口：`stream_react_workflow_events()`。ReAct 拓扑没有 `approval` 节点：`--approval interrupt` 在该模式下会回退到 inline 回调。
 
 ```text
 START
@@ -130,14 +133,41 @@ END
 
 - 调查阶段可能占满 `max_loops`，没有为编辑和最终总结预留轮次。
 - 缺少独立 verifier，无法自动发现“只写验证脚本但未修改生产代码”等问题。
-- benchmark 的 inline approval 若没有 handler，会拒绝风险命令并消耗循环。
+- 使用独立的 `REACT_PROMPT`（不含 Todo 指令），`--approval` 会透传给工具；只有 `interrupt` 模式因没有 `approval` 节点而回退到 inline 回调。
 - 对大型陌生仓库的复杂 issue，稳定性通常弱于带规划和反思的 graph 工作流。
+
+## 审批与中断
+
+高风险命令（安装依赖、网络下载、启动服务等）由 `core/approval.py` 分类，策略由 CLI `--approval`（或 `stream_*_workflow_events(approval_mode=...)`）选择：
+
+| 取值 | 行为 |
+|---|---|
+| `inline`（默认） | 命令执行前调用审批回调；CLI 交互询问，无回调则拒绝 |
+| `auto` | 直接放行（`taco run --approve` / 会话内 `/approve on` 等价） |
+| `deny` | 一律拒绝 |
+| `interrupt` | 图内 `approval` 节点挂起，答复后在同一进程继续 |
+
+`interrupt` 的执行路径：
+
+```text
+intent_router → planner/supervisor → approval ──interrupt()──→ 挂起（approval_required）
+                                          ↓ resume(decision)
+                                   context_monitor → actor → verifier → final
+```
+
+- `approval` 节点只在 `approval_mode="interrupt"` 时构建（`build_*_workflow(include_approval=True)`，节点实现见 `graph/approval_node.py`）。
+- 状态保存在进程级 `InMemorySaver`（`graph/saver.py`），`thread_id` 取该次运行的 trace id；driver 把 `__interrupt__` 翻译成 `approval_required`（含 `thread_id` 和风险命令）并以 `interrupted` 结束 trace。
+- CLI 收到 `approval_required` 后询问用户，再调用 `resume_workflow_events(mode, thread_id=..., decision={"approved": bool, "reason": str})` 继续；最多往返 `MAX_APPROVAL_ROUNDS` 次。
+- 决策写入 `approval_decision`，工具侧把 `interrupt` 映射成 `auto`/`deny`，不会二次暂停。
+- 该机制不做落盘：跨进程恢复仍由 `core/checkpoint.py` 负责；`interrupt` 挂起的运行只能由同一进程继续。
 
 ## 共同基础设施
 
 - `RuntimeState` 将文件和命令操作限制在指定 workspace。
 - 三种模式均实时产生工具、节点和最终结果事件，并写入本地 trace。
 - session workflow 负责多轮会话记录，并按 CLI 选择转发到三种工作流之一。
+- 阈值与限制集中在 `graph/orchestration_config.py` 的 `OrchestrationConfig`；`recursion_limit` 由 `max_attempts` 显式推导（`10 + 5 × attempts`）并写入 run log。条件边统一由 `graph/routing.py` 解析，节点只写结论字段。
+- 预算由 `graph/run_budget.py` 的 `RunBudget` 统一解释（verifier 重试不续期）；actor 退出原因来自 `graph/actor_exit.py` 的 `ActorExitReason`；停滞检测以变更文件集合与失败测试集合为主要信号。
 - graph 模式使用分层 memory、NOTEPAD 和 HISTORY_SUMMARY；ReAct 会读取分层 memory 快照，但不走图级压缩节点。
 - SWE-bench smoke runner 为每个实例创建独立仓库，强制任务路由，排除 TacoAgent 运行时文件，并导出官方格式的 `model_patch`。
 

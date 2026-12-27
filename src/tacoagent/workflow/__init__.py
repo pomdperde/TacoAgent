@@ -11,6 +11,7 @@ from .react_workflow import (
 )
 from tacoagent.graph.entry_nodes import chat_responder_node, intent_route_fn, intent_router_node
 from .session_workflow import stream_session_events
+from .resume import resume_workflow_events
 
 __all__ = [
     "build_workflow",
@@ -23,4 +24,5 @@ __all__ = [
     "chat_responder_node",
     "intent_route_fn",
     "stream_session_events",
+    "resume_workflow_events",
 ]

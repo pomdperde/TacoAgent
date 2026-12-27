@@ -5,6 +5,7 @@ from typing import Any, Callable
 from langchain_core.tools import StructuredTool
 from pydantic import BaseModel, Field
 
+from tacoagent.core.approval import ApprovalScope
 from tacoagent.core.model import iter_model_stream
 from tacoagent.core.provider import usage_event
 from tacoagent.core.run_log import bind_node
@@ -101,9 +102,30 @@ def build_tools(state: TacoGraphState) -> list[StructuredTool]:
     return build_structured_tools(
         runtime.workspace,
         task_name=state.get("task", "graph task"),
-        approval_mode=runtime.approval_mode,
+        approval_mode=_effective_approval_mode(state, runtime.approval_mode),
         approval_handler=runtime.approval_handler,
+        approved_commands=_approval_scope(state, runtime.approval_mode).approved_commands,
     )
+
+
+def _effective_approval_mode(state: TacoGraphState, configured: str) -> str:
+    """Tools never pause again once the graph approval node has decided.
+
+    ``interrupt`` is kept (rather than rewritten to ``auto``) so the command
+    tool still enforces the approved command scope; a denied or missing
+    decision degrades to ``deny``.
+    """
+    if configured != "interrupt":
+        return configured
+    decision = state.get("approval_decision") or {}
+    return "interrupt" if decision.get("approved") else "deny"
+
+
+def _approval_scope(state: TacoGraphState, configured: str) -> ApprovalScope:
+    if configured != "interrupt":
+        return ApprovalScope()
+    decision = state.get("approval_decision") or {}
+    return ApprovalScope.from_commands(decision.get("approved_commands"))
 
 
 def build_read_only_tools(state: TacoGraphState) -> list[StructuredTool]:

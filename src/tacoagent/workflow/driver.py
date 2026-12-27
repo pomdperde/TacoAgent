@@ -15,14 +15,26 @@ from tacoagent.graph.state import node_view, pack_context
 from typing import Any
 from uuid import uuid4
 
+from langgraph.types import Command
+
 from tacoagent.core.checkpoint import CheckpointManager, merge_checkpoint_update
 from tacoagent.core.run_log import iter_with_run_log
 from tacoagent.core.runtime import RuntimeState, bind_runtime
 from tacoagent.core.trace import WorkflowEventRecorder
+from tacoagent.graph.orchestration_config import OrchestrationConfig
 from tacoagent.graph.state import TacoGraphState
 from tacoagent.workflow.graph_failure import WorkflowExecutionError
 
 EventTranslator = Callable[[str, dict[str, Any]], dict[str, Any]]
+
+
+def _interrupt_payload(items: Any) -> dict[str, Any]:
+    """Normalize the ``__interrupt__`` chunk into the resume-facing request."""
+    for item in items if isinstance(items, (list, tuple)) else [items]:
+        value = getattr(item, "value", item)
+        if isinstance(value, dict):
+            return value
+    return {}
 
 
 def prepare_workflow_run(
@@ -80,19 +92,40 @@ def stream_graph_workflow(
     completed_nodes: set[str],
     failure_node: str | None = None,
     stream_version: str | None = "v2",
+    orchestration: OrchestrationConfig | None = None,
+    thread_id: str = "",
+    resume: Any = None,
 ) -> Iterator[dict[str, Any]]:
-    """Stream a compiled graph and emit the stable event contract."""
+    """Stream a compiled graph and emit the stable event contract.
+
+    ``thread_id`` is required when the graph carries a checkpointer; ``resume``
+    supplies the answer to a suspended ``interrupt`` and continues that thread.
+    """
     clean_inputs = dict(inputs)
     clean_inputs.pop("runtime", None)
     with bind_runtime(runtime):
         recorder.start(workflow, task, clean_inputs)
-        checkpoint_state: dict[str, Any] = dict(clean_inputs)
         stream_kwargs: dict[str, Any] = {"stream_mode": ["updates", "custom"]}
         if stream_version is not None:
             stream_kwargs["version"] = stream_version
-        for part in iter_with_run_log(
-            recorder.log, graph.stream(pack_context(clean_inputs), **stream_kwargs)
-        ):
+        config: dict[str, Any] = {}
+        if orchestration is not None:
+            # The enforced superstep budget is derived, not implicit: log the
+            # values that actually apply so a trace explains every cutoff.
+            config["recursion_limit"] = orchestration.recursion_limit()
+            recorder.record(
+                record_scope,
+                {"type": "orchestration_config", "workflow": workflow, **orchestration.snapshot()},
+            )
+        if thread_id:
+            config["configurable"] = {"thread_id": thread_id}
+        if config:
+            stream_kwargs["config"] = config
+        graph_input: Any = (
+            Command(resume=resume) if resume is not None else pack_context(clean_inputs)
+        )
+        checkpoint_state: dict[str, Any] = dict(clean_inputs)
+        for part in iter_with_run_log(recorder.log, graph.stream(graph_input, **stream_kwargs)):
             split = _split_stream_part(part)
             if split is None:
                 continue
@@ -106,6 +139,16 @@ def stream_graph_workflow(
                 continue
             if not isinstance(event, dict):
                 continue
+            if "__interrupt__" in event:
+                request = _interrupt_payload(event["__interrupt__"])
+                recorder.end(status="interrupted", result=request)
+                yield {
+                    "type": "approval_required",
+                    "thread_id": thread_id,
+                    "workflow": workflow,
+                    "request": request,
+                }
+                return
             for node, raw_update in event.items():
                 update = node_view(raw_update) if isinstance(raw_update, dict) else {}
                 checkpoint_state = merge_checkpoint_update(checkpoint_state, update)

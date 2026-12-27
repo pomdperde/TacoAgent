@@ -7,7 +7,10 @@ classification through the pure-read helpers in ``core.change_footprint``.
 """
 from __future__ import annotations
 
+import tempfile
 from pathlib import Path
+
+import pytest
 
 from tacoagent.core.change_footprint import (
     compare_footprints,
@@ -18,8 +21,24 @@ from tacoagent.core.file_journal import FileJournal
 from tacoagent.core.session_space import SessionSpace
 
 
-def _make_source_project(tmp_path: Path) -> Path:
-    project = tmp_path / "project"
+@pytest.fixture
+def workdir():
+    """Short, disposable project root for one test.
+
+    pytest's ``tmp_path`` sits under ``%TEMP%\\pytest-of-<user>``; on Windows
+    that prefix can be long enough that the nested
+    ``.tacoagent/sessions/<id>/workspace/.tacoagent/undo`` journal paths exceed
+    MAX_PATH. The rest of the suite already uses short ``TemporaryDirectory``
+    roots, so follow the same convention here.
+    """
+    with tempfile.TemporaryDirectory(
+        prefix="taco-fp-", ignore_cleanup_errors=True
+    ) as directory:
+        yield Path(directory)
+
+
+def _make_source_project(workdir: Path) -> Path:
+    project = workdir / "project"
     project.mkdir()
     (project / "alpha.py").write_text("x = 1\n", encoding="utf-8")
     (project / "beta.py").write_text("y = 2\n", encoding="utf-8")
@@ -40,8 +59,8 @@ def _edit(workspace: Path, path: str, old: bytes, new: bytes) -> str:
 # ---------------------------------------------------------------------------
 
 
-def test_baseline_manifest_written_on_create(tmp_path):
-    project = _make_source_project(tmp_path)
+def test_baseline_manifest_written_on_create(workdir):
+    project = _make_source_project(workdir)
     _, ws_a = SessionSpace(project, "alice").create()
     baseline = (ws_a / ".tacoagent" / "baseline.json")
     assert baseline.is_file(), "baseline manifest must be written at creation time"
@@ -51,8 +70,8 @@ def test_baseline_manifest_written_on_create(tmp_path):
     assert "gamma.py" in content
 
 
-def test_baseline_stops_at_dot_tacoagent(tmp_path):
-    project = _make_source_project(tmp_path)
+def test_baseline_stops_at_dot_tacoagent(workdir):
+    project = _make_source_project(workdir)
     _, ws = SessionSpace(project, "alice").create()
     manifest = extract_footprint(ws)
     # A cleanly-created session has no changes yet.
@@ -64,8 +83,8 @@ def test_baseline_stops_at_dot_tacoagent(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def test_extract_footprint_shows_only_touched_paths(tmp_path):
-    project = _make_source_project(tmp_path)
+def test_extract_footprint_shows_only_touched_paths(workdir):
+    project = _make_source_project(workdir)
     _, ws = SessionSpace(project, "alice").create()
     _edit(ws, "alpha.py", b"x = 1", b"x = 10")
     _edit(ws, "beta.py", b"y = 2", b"y = 20")
@@ -78,9 +97,9 @@ def test_extract_footprint_shows_only_touched_paths(tmp_path):
     assert fp["alpha.py"]["changed"] is True
 
 
-def test_compare_footprints_hard_conflict(tmp_path):
+def test_compare_footprints_hard_conflict(workdir):
     """Both sessions touch the same path but land different content → hard."""
-    project = _make_source_project(tmp_path)
+    project = _make_source_project(workdir)
     _, ws_a = SessionSpace(project, "alice").create()
     _, ws_b = SessionSpace(project, "bob").create()
 
@@ -98,9 +117,9 @@ def test_compare_footprints_hard_conflict(tmp_path):
     assert summary["hard_conflicts"] == ["alpha.py"]
 
 
-def test_compare_footprints_soft_risk_same_change(tmp_path):
+def test_compare_footprints_soft_risk_same_change(workdir):
     """Both sessions touch the same path and land the same content → soft."""
-    project = _make_source_project(tmp_path)
+    project = _make_source_project(workdir)
     _, ws_a = SessionSpace(project, "alice").create()
     _, ws_b = SessionSpace(project, "bob").create()
 
@@ -115,9 +134,9 @@ def test_compare_footprints_soft_risk_same_change(tmp_path):
     assert summary["soft_risks"] == ["alpha.py"]
 
 
-def test_compare_footprints_disjoint_paths(tmp_path):
+def test_compare_footprints_disjoint_paths(workdir):
     """Completely disjoint path sets → no overlap."""
-    project = _make_source_project(tmp_path)
+    project = _make_source_project(workdir)
     _, ws_a = SessionSpace(project, "alice").create()
     _, ws_b = SessionSpace(project, "bob").create()
 
@@ -132,12 +151,12 @@ def test_compare_footprints_disjoint_paths(tmp_path):
     assert summary["has_soft_risk"] is False
 
 
-def test_compare_footprints_delete_vs_edit_is_soft(tmp_path):
+def test_compare_footprints_delete_vs_edit_is_soft(workdir):
     """One side deletes, the other edits → soft (not hard; both are net-zero
     different but neither side's content dominates)."""
     from tacoagent.core.file_journal import FileJournal
 
-    project = _make_source_project(tmp_path)
+    project = _make_source_project(workdir)
     _, ws_a = SessionSpace(project, "alice").create()
     _, ws_b = SessionSpace(project, "bob").create()
 
@@ -154,22 +173,22 @@ def test_compare_footprints_delete_vs_edit_is_soft(tmp_path):
     assert summary["has_soft_risk"] is True
 
 
-def test_no_journal_entries_is_clean(tmp_path):
+def test_no_journal_entries_is_clean(workdir):
     """A session whose workspace has no journal entries should extract to {}.
 
     Baseline files were copied by ``SessionSpace.create()`` but none were
     touched, so the footprint should be empty.
     """
-    project = _make_source_project(tmp_path)
+    project = _make_source_project(workdir)
     _, ws = SessionSpace(project, "alice").create()
     assert extract_footprint(ws) == {}
 
 
-def test_rolled_back_entry_excluded_from_footprint(tmp_path):
+def test_rolled_back_entry_excluded_from_footprint(workdir):
     """A rolled-back edit should not contribute a final footprint."""
     from tacoagent.core.file_journal import FileJournal
 
-    project = _make_source_project(tmp_path)
+    project = _make_source_project(workdir)
     _, ws = SessionSpace(project, "alice").create()
 
     journal = FileJournal(ws)

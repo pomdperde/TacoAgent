@@ -8,7 +8,7 @@ from typing import Any, Iterator
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from tacoagent.core.model import create_model, iter_model_stream
 from tacoagent.core.workspace import WorkspaceSandbox
-from tacoagent.prompt.graph_prompt import ACTOR_PROMPT
+from tacoagent.prompt.graph_prompt import REACT_PROMPT
 from tacoagent.tools import build_structured_tools
 
 
@@ -42,7 +42,13 @@ def _token_usage(response: AIMessage) -> dict[str, int]:
 
 
 def stream_agent_events(
-    task: str, *, workspace: str | Path, max_loops: int = 15, memory_context: str = ""
+    task: str,
+    *,
+    workspace: str | Path,
+    max_loops: int = 15,
+    memory_context: str = "",
+    approval_mode: str = "inline",
+    approval_handler: Any = None,
 ) -> Iterator[dict[str, Any]]:
     """Run the legacy standalone ReAct loop and stream observable events."""
     task = task.strip()
@@ -52,13 +58,18 @@ def stream_agent_events(
         raise ValueError("max_loops must be greater than zero")
 
     sandbox = WorkspaceSandbox(workspace)
-    tools = build_structured_tools(sandbox, task_name=task)
+    tools = build_structured_tools(
+        sandbox,
+        task_name=task,
+        approval_mode=approval_mode,
+        approval_handler=approval_handler,
+    )
     tools_by_name = {tool.name: tool for tool in tools}
     agent = create_model(stream_usage=True).bind_tools(tools)
     user_content = task
     if memory_context:
         user_content += f"\n\nLayered memory:\n{memory_context}"
-    messages = [SystemMessage(content=ACTOR_PROMPT), HumanMessage(content=user_content)]
+    messages = [SystemMessage(content=REACT_PROMPT), HumanMessage(content=user_content)]
     last_ai_content = ""
     total_usage = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
 

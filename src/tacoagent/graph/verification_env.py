@@ -12,13 +12,19 @@ import shlex
 import subprocess
 import uuid
 import atexit
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout, as_completed
 from time import monotonic
 from typing import Any
 
 from tacoagent.core.runtime import require_runtime
-from tacoagent.graph.node_utils import build_tools, invoke_tool
+from tacoagent.graph.node_utils import build_tools, invoke_tool, stream_writer
 from tacoagent.graph.patch_status import inspect_workspace_patch
 from tacoagent.graph.state import TacoGraphState
+from tacoagent.graph.verification_plan import reused_results, select_retry_commands
+
+# Independent verification commands (per-file tests, linters) can run together;
+# four workers keep the machine responsive while still hiding most of the wait.
+PARALLEL_VERIFICATION_COMMANDS = 4
 
 BLOCKED_PATTERNS = re.compile(
     r"ModuleNotFoundError|No module named|without building the extension|"
@@ -37,6 +43,42 @@ def classify_verification(item: dict[str, Any]) -> tuple[str, str]:
     if BLOCKED_PATTERNS.search(detail):
         return "blocked", "environment_unavailable"
     return "failed", "command_failed"
+
+
+def _timeout_result(command: str) -> dict[str, Any]:
+    return {
+        "command": command,
+        "ok": False,
+        "status": "timed_out",
+        "category": "command_timeout",
+        "exit_code": None,
+        "stdout": "",
+        "stderr": "Verification deadline was reached before the command completed",
+    }
+
+
+def _run_one_verification(
+    command_tool: Any, command: str, *, deadline: float
+) -> dict[str, Any]:
+    """Run one command with its own timeout inside the shared deadline."""
+    remaining = max(0, int(deadline - monotonic()))
+    if remaining <= 0:
+        return _timeout_result(command)
+    raw = invoke_tool(
+        command_tool,
+        {"command": command, "timeout_seconds": min(60, remaining)},
+    )
+    item = raw if isinstance(raw, dict) else {}
+    status, category = classify_verification(item)
+    return {
+        "command": command,
+        "ok": bool(item.get("ok", False)),
+        "status": status,
+        "category": category,
+        "exit_code": item.get("exit_code"),
+        "stdout": str(item.get("stdout", "")),
+        "stderr": str(item.get("stderr", item.get("error", ""))),
+    }
 
 
 def run_verification_commands(
@@ -67,6 +109,32 @@ def run_verification_commands(
     remaining = max(0, int(deadline - monotonic()))
     if not commands or remaining <= 0:
         return results
+    # A retry re-runs only what can still change the verdict; the final allowed
+    # round re-runs everything so acceptance never rests on recycled evidence.
+    # Incremental mode is limited to runs with target tests: there the verdict is
+    # ground-truth driven, while interactive reviews still see every command rerun.
+    attempts = int(state.get("attempts", 0))
+    max_attempts = int(state.get("max_attempts", 3) or 3)
+    if attempts > 0 and required:
+        commands, skipped = select_retry_commands(
+            commands,
+            required=required,
+            previous_results=list(state.get("verification_results", [])),
+            final_round=attempts + 1 >= max_attempts,
+        )
+        if skipped:
+            results.extend(reused_results(
+                list(state.get("verification_results", [])), skipped
+            ))
+            stream_writer()({
+                "type": "verification_skipped",
+                "node": "verifier",
+                "attempt": attempts,
+                "commands": skipped,
+                "reason": "passed in the previous round; the final round re-runs everything",
+            })
+        if not commands:
+            return results
     docker_image = str(state.get("verification_docker_image", "")).strip()
     if docker_image:
         results.append(run_docker_commands(
@@ -77,25 +145,48 @@ def run_verification_commands(
         ))
         return results
     command_tool = next((tool for tool in build_tools(state) if tool.name == "command_run"), None)
-    for command in commands:
-        remaining = max(0, int(deadline - monotonic()))
-        if remaining <= 0:
-            break
-        raw = invoke_tool(
-            command_tool,
-            {"command": command, "timeout_seconds": min(60, remaining)},
-        )
-        item = raw if isinstance(raw, dict) else {}
-        status, category = classify_verification(item)
-        results.append({
+    if command_tool is None:
+        results.extend({
             "command": command,
-            "ok": bool(item.get("ok", False)),
-            "status": status,
-            "category": category,
-            "exit_code": item.get("exit_code"),
-            "stdout": str(item.get("stdout", "")),
-            "stderr": str(item.get("stderr", item.get("error", ""))),
-        })
+            "ok": False,
+            "status": "failed",
+            "category": "command_failed",
+            "exit_code": None,
+            "stdout": "",
+            "stderr": "Unknown tool",
+        } for command in commands)
+        return results
+    if len(commands) == 1:
+        results.append(_run_one_verification(command_tool, commands[0], deadline=deadline))
+        return results
+
+    # The commands are independent, so run them concurrently instead of paying
+    # their timeouts one after another. Results are re-ordered to command order
+    # so the verifier prompt stays deterministic.
+    completed: dict[str, dict[str, Any]] = {}
+    pool = ThreadPoolExecutor(max_workers=min(PARALLEL_VERIFICATION_COMMANDS, len(commands)))
+    try:
+        futures = {
+            pool.submit(_run_one_verification, command_tool, command, deadline=deadline): command
+            for command in commands
+        }
+        for future in as_completed(futures, timeout=max(1, remaining)):
+            command = futures[future]
+            try:
+                completed[command] = future.result()
+            except Exception as exc:  # noqa: BLE001 - a broken command must not stop the others
+                completed[command] = {
+                    **_timeout_result(command),
+                    "status": "blocked",
+                    "category": "environment_unavailable",
+                    "stderr": f"{type(exc).__name__}: {exc}",
+                }
+    except FutureTimeout:
+        pass
+    finally:
+        pool.shutdown(wait=False)
+    for command in commands:
+        results.append(completed.get(command) or _timeout_result(command))
     return results
 
 

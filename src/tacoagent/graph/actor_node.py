@@ -1,9 +1,8 @@
 from __future__ import annotations
 
-import hashlib
 import json
+import re
 from copy import deepcopy
-from datetime import datetime, timezone
 from time import monotonic, sleep
 from typing import Any
 
@@ -13,14 +12,13 @@ from tacoagent.core.model import create_model
 from tacoagent.core.provider import ProviderClient, is_timeout_error
 from tacoagent.core.runtime import require_runtime
 from tacoagent.graph.actor_budget import (
-    DEFAULT_ACTOR_MAX_TURNS,
-    DEFAULT_ACTOR_TOKEN_BUDGET,
     _bound_tool_args,
     _dynamic_actor_window,
     _extend_soft_deadline,
     _provider_call_timeout,
 )
 from tacoagent.graph.actor_context import compact_actor_messages
+from tacoagent.graph.actor_exit import ActorExitReason
 from tacoagent.graph.actor_policy import (
     EDIT_TOOLS,
     POLICY_REPROMPT_THRESHOLD,
@@ -28,18 +26,37 @@ from tacoagent.graph.actor_policy import (
     _tool_calls_are_truncated,
     _tool_policy_rejection,
 )
-from tacoagent.graph.actor_progress import NO_PROGRESS_TURN_LIMIT, ProgressDetector
+from tacoagent.graph.actor_progress import ProgressDetector
 from tacoagent.graph.node_utils import (
     build_todo_update_tool, build_tools, invoke_tool, model_usage_event,
     stream_model, stream_writer,
 )
 from tacoagent.graph.patch_status import inspect_workspace_patch
+from tacoagent.graph.run_budget import RunBudget
+from tacoagent.graph.tool_result_context import (
+    compact_text as _compact_text,
+    prompt_tool_result,
+)
 from tacoagent.graph.verification_env import DockerCommandRunner
 from tacoagent.graph.state import TacoGraphState
 from tacoagent.memory import MemoryService
 from tacoagent.prompt.graph_prompt import ACTOR_PROMPT, LOOP_POLICY_PROMPT
 
-PROMPT_TOOL_RESULT_CHARS = 6_000
+# pytest / unittest failure headlines, used to tell *which* tests still fail.
+_FAILURE_LINE = re.compile(r"^(?:FAILED|ERROR)\b.*|^E\s+\w*(?:Error|Exception)\b.*", re.MULTILINE)
+
+
+def _failure_signatures(results: list[dict[str, Any]]) -> frozenset[str]:
+    """Identify failing tests so a shrinking failure set counts as progress."""
+    signatures: set[str] = set()
+    for item in results:
+        if str(item.get("status")) == "passed":
+            continue
+        command = str(item.get("command", ""))
+        text = f"{item.get('stdout', '')}\n{item.get('stderr', '')}"
+        for match in _FAILURE_LINE.finditer(text):
+            signatures.add(f"{command}::{match.group(0).strip()[:160]}")
+    return frozenset(signatures)
 
 
 def _verification_succeeded(result: Any, *, has_production_patch: bool) -> bool:
@@ -48,15 +65,6 @@ def _verification_succeeded(result: Any, *, has_production_patch: bool) -> bool:
         and bool(result.get("ok", False))
         and has_production_patch
     )
-
-
-def _compact_text(value: Any, limit: int) -> str:
-    text = str(value or "")
-    if len(text) <= limit:
-        return text
-    head = max(1, limit * 2 // 3)
-    tail = max(1, limit - head)
-    return f"{text[:head]}\n...[{len(text) - limit} characters omitted]...\n{text[-tail:]}"
 
 
 def _compact_payload(payload: dict[str, Any]) -> dict[str, Any]:
@@ -88,29 +96,8 @@ def _compact_reprompt_messages(payload: dict[str, Any], reason: str) -> list[Any
 
 
 def _prompt_tool_result(result: Any, *, workspace: Any, tool_name: str) -> dict[str, Any] | Any:
-    """Keep a small evidence capsule in-context and index the full result locally."""
-    serialized = json.dumps(result, ensure_ascii=False, default=str)
-    if len(serialized) <= PROMPT_TOOL_RESULT_CHARS:
-        return result
-    memory_id = "tool-" + hashlib.sha256(serialized.encode("utf-8")).hexdigest()[:20]
-    stored = MemoryService(workspace).store_detail({
-        "memory_id": memory_id,
-        "created_at": datetime.now(timezone.utc).isoformat(),
-        "task": f"actor tool output: {tool_name}",
-        "status": "tool_output",
-        "summary": f"Full {tool_name} result ({len(serialized)} characters)",
-        "tool_name": tool_name,
-        "result": result,
-    })
-    preview: dict[str, Any] = {
-        "ok": bool(result.get("ok", False)) if isinstance(result, dict) else True,
-        "truncated_for_context": True,
-        "original_characters": len(serialized),
-        "preview": _compact_text(serialized, PROMPT_TOOL_RESULT_CHARS - 700),
-    }
-    if stored.get("ok"):
-        preview.update({"memory_id": memory_id, "detail_tool": "memory_get"})
-    return preview
+    """Alias kept for callers that import the actor's helper directly."""
+    return prompt_tool_result(result, workspace=workspace, tool_name=tool_name)
 
 
 def _verification_result_from_tool(
@@ -193,17 +180,17 @@ def actor_node(state: TacoGraphState) -> dict[str, Any]:
     actor_verification_results: list[dict[str, Any]] = []
     summary = ""
     actor_started = monotonic()
-    deadline = float(state.get("run_deadline_monotonic", 0) or 0)
-    run_remaining = max(0.0, deadline - actor_started) if deadline else None
+    budget = RunBudget.from_state(state)
+    deadline = budget.run_deadline
     soft_budget, maximum_window = _dynamic_actor_window(
-        run_remaining=run_remaining,
-        preferred_budget=max(5, int(state.get("actor_time_budget_seconds", 300))),
-        verifier_reserve=max(0, int(state.get("verifier_reserve_seconds", 120))),
+        run_remaining=budget.remaining(actor_started),
+        preferred_budget=max(5.0, budget.actor_soft_budget_seconds),
+        verifier_reserve=max(0.0, budget.verifier_reserve_seconds),
     )
     soft_deadline = actor_started + soft_budget
     maximum_deadline = deadline if deadline else actor_started + maximum_window
-    token_budget = max(1, int(state.get("actor_token_budget", DEFAULT_ACTOR_TOKEN_BUDGET)))
-    max_turns = max(1, int(state.get("actor_max_turns", DEFAULT_ACTOR_MAX_TURNS)))
+    token_budget = budget.actor_token_budget
+    max_turns = budget.actor_max_turns
     provider_timeout = max(1.0, float(state.get("actor_provider_timeout_seconds", 60)))
     provider = ProviderClient(
         request_timeout=provider_timeout,
@@ -214,16 +201,12 @@ def actor_node(state: TacoGraphState) -> dict[str, Any]:
     )
     tokens_used = 0
     turn_count = 0
-    progress = ProgressDetector(
-        no_progress_turn_limit=int(
-            state.get("actor_no_progress_turn_limit", NO_PROGRESS_TURN_LIMIT)
-        )
-    )
+    progress = ProgressDetector(no_progress_turn_limit=budget.no_progress_turn_limit)
     progress_extensions = 0
     provider_timeout_retries = 0
     consecutive_policy_blocks = 0
     use_compact_reprompt = False
-    exit_reason = "completed"
+    exit_reason = ActorExitReason.NATURAL_COMPLETION
     steer_notes: list[str] = []
     plan_superseded = False
 
@@ -248,24 +231,24 @@ def actor_node(state: TacoGraphState) -> dict[str, Any]:
             emitted.append(note)
             steer_notes.append(steer)
             plan_superseded = True
-            exit_reason = "user_steer"
+            exit_reason = ActorExitReason.USER_STEER
             break
 
         now = monotonic()
         if now >= maximum_deadline:
-            exit_reason = "instance_time_budget"
+            exit_reason = ActorExitReason.INSTANCE_TIME_BUDGET
             writer({"type": "actor_budget_exhausted", "node": "actor",
                     "budget_type": "instance_time",
                     "elapsed_seconds": round(now - actor_started, 3)})
             break
         if tokens_used >= token_budget:
-            exit_reason = "token_budget"
+            exit_reason = ActorExitReason.TOKEN_BUDGET
             writer({"type": "actor_budget_exhausted", "node": "actor",
                     "budget_type": "tokens", "tokens_used": tokens_used,
                     "token_budget": token_budget})
             break
         if now >= soft_deadline and not progress.has_productive_progress:
-            exit_reason = "soft_budget_without_progress"
+            exit_reason = ActorExitReason.SOFT_BUDGET_WITHOUT_PROGRESS
             writer({"type": "actor_soft_budget_reached", "node": "actor",
                     "elapsed_seconds": round(now - actor_started, 3),
                     "no_progress_turns": progress.no_progress_turns,
@@ -322,7 +305,7 @@ def actor_node(state: TacoGraphState) -> dict[str, Any]:
                 continue
             summary = f"Model call failed: {type(exc).__name__}: {exc}"
             writer({"type": "actor_model_error", "node": "actor", "error": summary})
-            exit_reason = "model_error"
+            exit_reason = ActorExitReason.MODEL_ERROR
             break
 
         provider_wait = round(monotonic() - provider_started, 3)
@@ -341,11 +324,12 @@ def actor_node(state: TacoGraphState) -> dict[str, Any]:
 
         calls = getattr(response, "tool_calls", None) or []
         if not calls:
-            exit_reason = "natural_completion"
+            exit_reason = ActorExitReason.NATURAL_COMPLETION
             break
 
         turn_made_progress = False
         turn_made_productive = False
+        turn_results_start = len(actor_verification_results)
         retries: list[str] = []
         reprompt = False
         for call in calls:
@@ -423,6 +407,16 @@ def actor_node(state: TacoGraphState) -> dict[str, Any]:
                 "stop_reason": _response_stop_reason(response) or "tool_use",
                 "made_progress": turn_made_progress,
                 "made_productive_progress": turn_made_productive})
+        # Tool names only classify activity. A turn that changed files, or that
+        # changed which tests fail, advanced the task even without an edit tool.
+        if progress.observe_turn(
+            changed_files=frozenset(
+                inspect_workspace_patch(runtime.workspace).get("changed_files") or ()
+            ),
+            failures=_failure_signatures(actor_verification_results[turn_results_start:]),
+        ):
+            turn_made_progress = True
+            turn_made_productive = True
         if retries:
             messages.append(HumanMessage(content="\n".join(retries)))
         if turn_made_productive:
@@ -438,12 +432,12 @@ def actor_node(state: TacoGraphState) -> dict[str, Any]:
                         "extensions": progress_extensions})
         no_progress_turns = progress.end_turn(turn_made_progress)
         if progress.limit_reached():
-            exit_reason = "no_progress"
+            exit_reason = ActorExitReason.NO_PROGRESS
             writer({"type": "no_progress_termination", "node": "actor",
                     "consecutive_turns": no_progress_turns})
             break
     else:
-        exit_reason = "turn_limit"
+        exit_reason = ActorExitReason.TURN_LIMIT
 
     patch_status = inspect_workspace_patch(runtime.workspace)
     if docker_runner is not None:
@@ -453,7 +447,7 @@ def actor_node(state: TacoGraphState) -> dict[str, Any]:
         "turns": turn_count,
         "elapsed_ms": int((monotonic() - actor_started) * 1000),
     }
-    writer({"type": "actor_loop_end", "node": "actor", "reason": exit_reason,
+    writer({"type": "actor_loop_end", "node": "actor", "reason": exit_reason.value,
             "usage": actor_usage, "patch_status": patch_status})
     update: dict[str, Any] = {
         "messages": emitted,
@@ -461,6 +455,7 @@ def actor_node(state: TacoGraphState) -> dict[str, Any]:
         "last_actor_summary": summary,
         "patch_status": patch_status,
         "actor_usage": actor_usage,
+        "actor_exit_reason": exit_reason.value,
         "actor_verification_results": actor_verification_results,
         "plan_superseded": plan_superseded,
     }

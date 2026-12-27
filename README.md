@@ -2,6 +2,7 @@
 
 ## Documentation
 
+- [Sandbox design and defenses](docs/SANDBOX.md)
 - [Project summary (2026-09-01)](docs/TACOAGENT_PROJECT_SUMMARY_2026-09-01.md)
 - [Single-agent SWE-bench Verified rerun (2026-09-01)](docs/SWE_BENCH_SINGLE_AGENT_RERUN_2026-09-01.md)
 - [Workflow architecture and selection](docs/WORKFLOWS.md)
@@ -40,7 +41,23 @@ taco                          # 直接进入交互式助手
 | `/clear` | 归档当前会话并开始新会话 |
 | `/exit` | 退出 |
 
-也支持单次执行：`taco run "把 utils.py 里的重复逻辑抽成函数"`。模型输出按 token 实时流式渲染（Actor 与 react 模式），工具调用、验证结果在流结束后单行汇总；provider 不支持流式或调用失败时会自动回退到普通调用。高风险命令（安装依赖、网络下载、启动服务等）默认需要确认；交互式 `taco run` 会询问，`chat` 中默认跳过，可用 `/approve on` 放行，或 `taco run --approve` 直接允许。
+也支持单次执行：`taco run "把 utils.py 里的重复逻辑抽成函数"`（`run` 直接把任务送给工作流，不再调用意图分类模型；`chat` 才做意图判断）。模型输出按 token 实时流式渲染（Actor 与 react 模式），工具调用、验证结果在流结束后单行汇总；provider 不支持流式或调用失败时会自动回退到普通调用。高风险命令（安装依赖、网络下载、启动服务等）默认需要确认：交互式 `taco run` 会询问，`chat` 中默认跳过，可用 `/approve on` 放行。
+
+审批策略由 `--approval` 选择（`run` 与 `chat` 都支持）：
+
+| 取值 | 行为 |
+|---|---|
+| `inline`（默认） | 命令执行前同步询问；非交互环境直接拒绝 |
+| `auto` | 直接放行（等价于 `run --approve`） |
+| `deny` | 一律拒绝，不执行 |
+| `interrupt` | 在图中 `approval` 节点挂起，CLI 打印风险命令并询问；答复后由同一进程 `resume_workflow_events` 继续执行 |
+
+```bash
+taco run "安装 pytest 并跑测试" --approval interrupt
+taco chat --approval auto
+```
+
+`interrupt` 的挂起点是进程内 checkpoint（`InMemorySaver`），因此**必须由同一进程继续**；跨进程恢复仍使用 `.tacoagent/` 下的自建 checkpoint。
 
 模型接口兼容 OpenAI 协议：`TACO_MODEL` + `TACO_BASE_URL` 即可接入 DeepSeek 或本地 vLLM/Ollama 等；旧的 `OPENAI_*` 变量仍然有效。所有写入都会记录到 `.tacoagent/undo/`，可用 `/undo` 或 `taco rollback` 回滚。
 

@@ -5,18 +5,18 @@ from time import perf_counter
 from tacoagent.graph.state import node_view
 from typing import Any, Iterator
 
-from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 
 from tacoagent.core.react import stream_agent_events
 from tacoagent.core.runtime import require_runtime
 from tacoagent.core.trace import trace_now
 from tacoagent.memory import MemoryService, format_layered_memory_for_prompt
+from tacoagent.graph.orchestration_config import OrchestrationConfig
 from tacoagent.graph.state import TacoGraphState
-from tacoagent.graph.entry_nodes import chat_responder_node, intent_route_fn, intent_router_node
+from tacoagent.graph.entry_nodes import chat_responder_node, intent_router_node
 from tacoagent.graph.patch_status import inspect_workspace_patch
+from tacoagent.workflow.builder import REACT_TOPOLOGY, build_graph
 from tacoagent.workflow.driver import prepare_workflow_run, stream_graph_workflow
-from tacoagent.workflow.single_agent_workflow import _observed_node
 
 
 def react_node(state: TacoGraphState) -> dict[str, Any]:
@@ -39,6 +39,8 @@ def react_node(state: TacoGraphState) -> dict[str, Any]:
             workspace=runtime.workspace,
             max_loops=int(state.get("react_max_loops", 15)),
             memory_context=format_layered_memory_for_prompt(memory),
+            approval_mode=runtime.approval_mode,
+            approval_handler=runtime.approval_handler,
         ):
             if event["type"] == "final_answer":
                 final_answer = str(event.get("content", ""))
@@ -62,20 +64,16 @@ def react_node(state: TacoGraphState) -> dict[str, Any]:
     return output
 
 
-def build_react_workflow() -> CompiledStateGraph:
-    graph = StateGraph(TacoGraphState)
-    graph.add_node("intent_router", _observed_node("intent_router", intent_router_node))
-    graph.add_node("chat_responder", _observed_node("chat_responder", chat_responder_node))
-    graph.add_node("react", react_node)
-    graph.add_edge(START, "intent_router")
-    graph.add_conditional_edges(
-        "intent_router",
-        intent_route_fn,
-        {"chat": "chat_responder", "workflow": "react"},
+def build_react_workflow(*, checkpointer: Any = None) -> CompiledStateGraph:
+    return build_graph(
+        REACT_TOPOLOGY,
+        {
+            "intent_router": intent_router_node,
+            "chat_responder": chat_responder_node,
+            "react": react_node,
+        },
+        checkpointer=checkpointer,
     )
-    graph.add_edge("chat_responder", END)
-    graph.add_edge("react", END)
-    return graph.compile()
 
 
 def _translate_event(node: str, update: dict[str, Any]) -> dict[str, Any]:
@@ -108,6 +106,7 @@ def stream_react_workflow_events(
         raise ValueError("Task must not be empty")
     if max_loops <= 0:
         raise ValueError("max_loops must be greater than zero")
+    orchestration = OrchestrationConfig(max_attempts=max_loops)
     runtime, recorder, checkpoint = prepare_workflow_run(
         workspace,
         task,
@@ -134,4 +133,5 @@ def stream_react_workflow_events(
         translate=_translate_event,
         completed_nodes={"chat_responder", "react"},
         stream_version=None,
+        orchestration=orchestration,
     )

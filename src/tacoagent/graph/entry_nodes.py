@@ -7,6 +7,7 @@ from langchain_core.messages import HumanMessage, SystemMessage
 
 from tacoagent.core.model import create_model
 from tacoagent.graph.node_utils import stream_model, stream_writer
+from tacoagent.graph.routing import intent_route
 from tacoagent.graph.state import TacoGraphState
 from tacoagent.prompt.entry_prompt import CHAT_RESPONDER_PROMPT, INTENT_ROUTER_PROMPT
 
@@ -102,4 +103,5 @@ def chat_responder_node(state: TacoGraphState) -> dict[str, Any]:
 
 
 def intent_route_fn(state: TacoGraphState) -> str:
-    return "workflow" if state.get("intent_route") == "workflow" else "chat"
+    """Alias kept for callers of the entry module; routing owns the logic."""
+    return intent_route(state)

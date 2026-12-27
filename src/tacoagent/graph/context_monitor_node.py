@@ -6,6 +6,7 @@ from langchain_core.messages import HumanMessage
 
 from tacoagent.core.model import create_model
 from tacoagent.graph.node_utils import stream_writer
+from tacoagent.graph.routing import context_monitor_route
 from tacoagent.graph.state import TacoGraphState
 from tacoagent.memory import MemoryService, format_layered_memory_for_prompt
 
@@ -89,15 +90,3 @@ def context_monitor_node(state: TacoGraphState) -> dict[str, Any]:
         "context_should_compress": token_count > hard_threshold,
         "context_next_node": state.get("context_next_node", "verifier"),
     }
-
-
-def context_monitor_route(state: TacoGraphState) -> str:
-    from tacoagent.graph.state import node_view
-    state = node_view(state)
-    if state.get("passed"):
-        return "final"
-    # Route to compressor for either elision (soft) or summarization (hard).
-    if state.get("context_should_elide") or state.get("context_should_compress"):
-        return "context_compressor"
-    next_node = state.get("context_next_node", "verifier")
-    return next_node if next_node in {"actor", "verifier", "final"} else "verifier"

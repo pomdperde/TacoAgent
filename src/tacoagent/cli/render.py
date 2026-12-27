@@ -71,12 +71,19 @@ def _tool_result_text(name: str, result: Any) -> tuple[bool, str]:
     return True, "ok"
 
 
-def _render_events(events: Any) -> None:
-    """Render the event stream, printing model text live as it arrives."""
+def _render_events(events: Any) -> dict[str, Any] | None:
+    """Render the event stream, printing model text live as it arrives.
+
+    Returns the last ``approval_required`` event so the caller can answer a
+    suspended run; ``None`` means the stream finished on its own.
+    """
     active_node: str | None = None
     streamed = ""
     last_stream = {"node": "", "text": ""}
+    pending: dict[str, Any] | None = None
     for event in events:
+        if event.get("type") == "approval_required":
+            pending = event
         if event.get("type") == "ai_delta":
             node = str(event.get("node", ""))
             delta = str(event.get("delta", ""))
@@ -107,6 +114,7 @@ def _render_events(events: Any) -> None:
         _render_event(event)
     if active_node is not None:
         console.print()
+    return pending
 
 
 def _render_event(event: dict[str, Any]) -> None:
@@ -186,5 +194,17 @@ def _render_event(event: dict[str, Any]) -> None:
             console.print(Pretty(event["results"]))
     elif event_type == "final_answer":
         console.print(Panel(str(event.get("content", "")), title="🌮 TacoAgent"))
+    elif event_type == "approval_required":
+        request = event.get("request") or {}
+        console.print("\n[bold yellow]⏸ 审批挂起[/] — 计划中的高风险命令：")
+        for item in request.get("risky_commands", []) or []:
+            console.print(
+                f"  • [bold]{item.get('command', '')}[/] "
+                f"[dim]({item.get('risk_reason', '')})[/]"
+            )
+    elif event_type == "approval_decision":
+        approved = bool(event.get("approved"))
+        marker = "✓ 已放行" if approved else "✗ 已拒绝"
+        console.print(f"[{'green' if approved else 'red'}]{marker}[/] [dim]{event.get('reason', '')}[/]")
     elif event_type == "workflow_error":
         console.print(f"[bold red]Workflow error:[/] {_compact(event.get('error', ''), 600)}")

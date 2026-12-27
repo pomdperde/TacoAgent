@@ -103,6 +103,8 @@ class CoreState(TypedDict, total=False):
     acceptance_criteria: list[str]
     final_answer: str
     last_actor_summary: str
+    # Typed stop reason from graph.actor_exit.ActorExitReason.
+    actor_exit_reason: str
     attempts: int
     max_attempts: int
     last_error: str
@@ -126,6 +128,8 @@ class VerificationState(TypedDict, total=False):
     verification_feedback: dict[str, Any]
     require_production_patch: bool
     passed: bool
+    # Verdict published by the graph approval node when a run suspends for it.
+    approval_decision: dict[str, Any]
 
 
 class ContextState(TypedDict, total=False):
