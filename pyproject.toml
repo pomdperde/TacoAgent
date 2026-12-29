@@ -25,6 +25,8 @@ tacoagent = "tacoagent.cli.app:main"
 memory = ["mem0ai>=1.0", "qdrant-client>=1.9"]
 search = ["tavily-python>=0.5"]
 evaluation = ["deepeval>=4.1,<5", "langsmith>=0.3.13"]
+# scripts/render-tech-pdf.py: Markdown → PDF for the tracked technical docs.
+docs = ["markdown>=3.5"]
 swebench = ["datasets>=2.14", "swebench"]
 multilang = [
     "tree-sitter>=0.22",
