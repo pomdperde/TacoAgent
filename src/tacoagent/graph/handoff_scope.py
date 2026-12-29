@@ -4,6 +4,7 @@ import json
 import re
 from typing import Any
 
+from tacoagent.graph.coordination import artifact_payload
 from tacoagent.graph.patch_status import inspect_workspace_patch
 from tacoagent.graph.state import HandoffDeliverable, HandoffScope, TacoGraphState
 
@@ -59,9 +60,10 @@ def _task_subset(state: TacoGraphState, focus: list[str], limit: int = 600) -> s
 def _prior_handoff_summaries(
     state: TacoGraphState, *, exclude_to: str | None = None, limit: int = 3
 ) -> list[str]:
+    """The most recent handoff summaries first; the window is newest-to-oldest."""
     handoffs = state.get("agent_handoffs", [])
     picked: list[str] = []
-    for handoff in handoffs[-12:]:
+    for handoff in reversed(handoffs[-12:]):
         if exclude_to and handoff.get("to_agent") == exclude_to:
             continue
         summary = str(handoff.get("summary") or handoff.get("result") or "").strip()
@@ -70,20 +72,21 @@ def _prior_handoff_summaries(
         picked.append(summary[:200])
         if len(picked) >= limit:
             break
-    # handoff_session_snapshot 里也带 summary，让新 session 的 specialist 能看到
+    # handoff_session_snapshot 承接上一个 session；只在还有空位时用最新的几条补足
     snapshot = str(state.get("handoff_session_snapshot", "") or "").strip()
     if snapshot and len(picked) < limit:
         try:
             parsed = json.loads(snapshot)
-            if isinstance(parsed, list):
-                for item in parsed[-3:]:
-                    if picked or len(picked) >= limit:
-                        break
-                    s = str(item.get("summary", "")).strip()
-                    if s:
-                        picked.append(s[:200])
         except (json.JSONDecodeError, TypeError):
-            pass
+            parsed = None
+        if isinstance(parsed, list):
+            for item in reversed(parsed):
+                summary = str(item.get("summary", "")).strip()
+                if not summary:
+                    continue
+                picked.append(summary[:200])
+                if len(picked) >= limit:
+                    break
     return picked
 
 
@@ -102,9 +105,54 @@ def _relevant_todos(state: TacoGraphState, instruction: str) -> list[dict[str, A
     return matched[:6] or todos[:6]
 
 
+def _coordination_scope(state: TacoGraphState) -> dict[str, Any]:
+    """Trimmed contract/plan/step artifacts so a specialist acts on the current revision."""
+    scope: dict[str, Any] = {}
+    contract = state.get("task_contract")
+    contract_body = artifact_payload(contract)
+    if contract_body:
+        scope["task_contract"] = {
+            "version": (contract or {}).get("version"),
+            "objective": str(contract_body.get("objective", ""))[:400],
+            "acceptance_criteria": [
+                str(item)[:200] for item in contract_body.get("acceptance_criteria", [])
+            ][:6],
+            "verification_commands": [
+                str(item) for item in contract_body.get("verification_commands", [])
+            ][:4],
+        }
+    plan = state.get("plan_artifact")
+    plan_body = artifact_payload(plan)
+    if plan_body:
+        scope["plan"] = {
+            "version": (plan or {}).get("version"),
+            "summary": str(plan_body.get("summary", ""))[:400],
+            "steps": [
+                {
+                    "id": str(step.get("id", ""))[:60],
+                    "content": str(step.get("content", ""))[:200],
+                    "status": str(step.get("status", "")),
+                }
+                for step in plan_body.get("steps", [])[:8]
+            ],
+        }
+    step = state.get("current_step")
+    step_body = artifact_payload(step)
+    if step_body:
+        scope["current_step"] = {
+            "version": (step or {}).get("version"),
+            "agent": str(step_body.get("agent", "")),
+            "status": str(step_body.get("status", "")),
+            "changed_files": [
+                str(item)[:200] for item in step_body.get("changed_files", [])
+            ][:8],
+        }
+    return scope
+
+
 def build_search_scope(state: TacoGraphState, instruction: str) -> HandoffScope:
     focus = _extract_focus(instruction)
-    return {
+    scope: HandoffScope = {
         "task_subset": _task_subset(state, focus),
         "focus": focus,
         "todos_relevant": _relevant_todos(state, instruction),
@@ -117,6 +165,8 @@ def build_search_scope(state: TacoGraphState, instruction: str) -> HandoffScope:
         "last_error": str(state.get("last_error", ""))[:800],
         "acceptance_criteria": [str(c) for c in state.get("acceptance_criteria", [])[:3]],
     }
+    scope.update(_coordination_scope(state))
+    return scope
 
 
 def build_code_scope(state: TacoGraphState, instruction: str) -> HandoffScope:
@@ -134,7 +184,7 @@ def build_code_scope(state: TacoGraphState, instruction: str) -> HandoffScope:
     changed = patch.get("production_files_changed")
     changed_list = [str(f) for f in changed] if isinstance(changed, list) else []
     workspace_paths = list(dict.fromkeys(changed_list[:8] + focus))
-    return {
+    scope: HandoffScope = {
         "task_subset": _task_subset(state, focus),
         "focus": focus,
         "todos_relevant": _relevant_todos(state, instruction),
@@ -150,15 +200,8 @@ def build_code_scope(state: TacoGraphState, instruction: str) -> HandoffScope:
         "last_error": str(state.get("last_error", ""))[:1200],
         "workspace_paths": workspace_paths,
     }
-
-
-def build_specialist_snapshot(scope: HandoffScope, *, instruction: str, agent_name: str) -> str:
-    snapshot: dict[str, Any] = {
-        "agent": agent_name,
-        "directive": instruction.strip(),
-        "scope": {k: v for k, v in scope.items() if v},
-    }
-    return json.dumps(snapshot, ensure_ascii=False, default=str)
+    scope.update(_coordination_scope(state))
+    return scope
 
 
 def classify_specialist_result(result: dict[str, Any]) -> str:

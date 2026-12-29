@@ -95,6 +95,7 @@ multi_agent_supervisor（压缩后重新规划下一轮）
 - `searchAgent` 只使用 WebSearchTool，返回研究摘要和来源。
 - `codeAgent` 使用工作区工具和 TodoUpdateTool，负责实现与检查。
 - 交接记录、研究笔记、来源和代码摘要写回共享状态，供 verifier 和下一轮 supervisor 使用。
+- 专家的 scope 里带契约/计划/当前步骤的精简版（含版本号），不必从对话里重推目标。
 - Verifier 失败后只应委派缺失修复，避免整项任务重做。
 - SWE-bench runner 会设置 `disable_web_search=True`，防止基准答案泄漏。
 

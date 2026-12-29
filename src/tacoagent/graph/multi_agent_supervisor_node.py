@@ -84,13 +84,15 @@ def _append_handoff(
         "summary": summary,
         "deliverables": deliverables,
         "cost": cost,
-        "blockers": blockers,
         "turn_index": turn_index,
         "session_turn": session_turn,
         "triggered_auto_handoff": False,
         # 兼容字段
         "result": summary,
     }
+    if blockers and "blockers" not in deliverables:
+        # blockers 的唯一权威位置是 deliverables.blockers
+        deliverables["blockers"] = blockers
     handoffs.append(handoff)
     state["agent_handoffs"] = handoffs
     return handoff

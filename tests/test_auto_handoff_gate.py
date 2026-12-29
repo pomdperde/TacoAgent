@@ -129,6 +129,27 @@ class AutoHandoffGateTests(unittest.TestCase):
         self.assertTrue(any("handoff count" in r for r in triggered["reasons"]))
         self.assertEqual(triggered["handoff_count"], 4)
 
+    def test_count_threshold_fires_once_per_batch(self) -> None:
+        """数量阈值按“距上次换段”计数：触发后下一条不会立刻再触发。"""
+        state = self._new_state()
+        state["handoff_count_threshold"] = 2
+        for i in range(2):
+            handoff = _handoff(tokens=10, turns=1, summary=f"h{i}")
+            state["agent_handoffs"].append(handoff)
+            triggered = check_auto_handoff(state, handoff)
+        self.assertTrue(bool(triggered))
+        self.assertEqual(triggered["handoff_count"], 2)
+        apply_auto_handoff(state, triggered)
+
+        nxt = _handoff(tokens=10, turns=1, summary="next")
+        state["agent_handoffs"].append(nxt)
+        self.assertFalse(bool(check_auto_handoff(state, nxt)))
+
+        # 再攒够 2 条后重新触发
+        following = _handoff(tokens=10, turns=1, summary="following")
+        state["agent_handoffs"].append(following)
+        self.assertTrue(bool(check_auto_handoff(state, following)))
+
     # ---- 多条件同时触发 ----
     def test_multi_reason_trigger(self) -> None:
         state = self._new_state()

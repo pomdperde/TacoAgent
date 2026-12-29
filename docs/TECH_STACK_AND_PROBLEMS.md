@@ -563,10 +563,10 @@ else: exit_reason = TURN_LIMIT
 ### 4.9 multi-agent 协作与自动换段
 
 - **supervisor 不直接动文件**：先 `TodoWriteTool` 落计划（未落计划前的委派直接返回错误），再通过交接工具委派。
-- **scope 构建**（`handoff_scope`）：任务子集（按指令中的路径/符号抽取窗口）、相关 TODO、验收标准、验证命令与反馈、研究笔记、最近来源、历史交接摘要、错误、涉及路径；超出预算时截断。
+- **scope 构建**（`handoff_scope`）：任务子集（按指令中的路径/符号抽取窗口）、相关 TODO、验收标准、验证命令与反馈、研究笔记、最近来源、历史交接摘要（**最新优先**，余量用 session snapshot 补足）、协调工件精简版（`task_contract`/`plan`/`current_step`，带版本号）、错误、涉及路径；超出预算时截断。
 - **专家独立上下文**：`searchAgent` 只拿 `WebSearchTool`；`codeAgent` 拿工作区工具 + `TodoUpdateTool`，会话号形如 `codeAgent-<seq>|<session_id>`，内部消息**不回灌** supervisor。codeAgent 每 15 轮上限，检测到已有生产改动后累计只读调用 ≥ 收敛额度（默认 4）即提示收敛；todos 会持久化到 `TODO.md`。
 - **交接记录结构**：`from_agent/to_agent/instruction/status/summary/deliverables(files_changed, tests_run, notes, blockers)/cost(turns, tokens, elapsed_ms)/scope/session_turn/turn_index/triggered_auto_handoff`，并保留旧 `result` 兼容字段。
-- **阈值自动换段**（`handoff_gate`）：累计 tokens ≥ 2,500、累计 turns ≥ 6、或 handoff 次数 ≥ 4 时，把最近 12 条交接压成 snapshot（summary 220 字符、指令 160 字符），重置累计、`session_turn +1`，下一批专家拿到干净 scope。
+- **阈值自动换段**（`handoff_gate`）：累计 tokens ≥ 2,500、累计 turns ≥ 6、或**距上次换段已产生 ≥ 4 条 handoff**（按批计数，触发一次后重新计数，不会每条都触发）时，把最近 12 条交接压成 snapshot（summary 220 字符、指令 160 字符），重置累计、`session_turn +1`，下一批专家拿到干净 scope。
 - **工件交接**（`graph/coordination.py`）：agent 之间传的是带 `version/hash` 的结构化产物，而不是自然语言长文——`task_contract`（目标 + 验收标准 + 验证命令，supervisor 发布计划时生成）、`plan`（summary + 步骤 id/content/status）、`current_step`（每次 specialist 返回时记录 agent/instruction/status/changed_files）、`verdict`（verifier 判定）。`coordination_phase` 走 `planning → implementing → verifying → done/stopped`，只有 `verdict.passed` 能让本轮进入 `done`。
 - **失败分类路由**：verifier 发布 `failure_class`（environment / plan / implementation / criteria）、`failure_signature`、`failure_repeats`、`escalation_level`、`retry_decision`；`routing.multi_agent_should_retry()` 只在该决策允许时把 verifier 接回 `context_compressor → supervisor`，environment、额度和升级耗尽都直接终局。同一失败重复 2 次要求换策略，再重复则停止交还用户。
 - **重规划上下文隔离**：supervisor 只从 `verdict.evidence` + `failure_class/repeats/escalation_level` 和 `last_error` 得到失败摘要，不接收实现者自述（`last_actor_summary` 只写 final 报告）。

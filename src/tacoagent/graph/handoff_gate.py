@@ -64,6 +64,20 @@ def build_handoff_session_snapshot(state: TacoGraphState, limit: int = 12) -> st
     return json.dumps(compact, ensure_ascii=False, default=str)
 
 
+def _handoffs_since_last_trigger(state: TacoGraphState) -> int:
+    """Count handoffs produced since the last auto handoff.
+
+    Using the lifetime list length would make every handoff after the fourth
+    start a new session; the threshold should fire once per N handoffs.
+    """
+    count = 0
+    for item in reversed(state.get("agent_handoffs", [])):
+        if item.get("triggered_auto_handoff"):
+            break
+        count += 1
+    return count
+
+
 def check_auto_handoff(
     state: TacoGraphState,
     handoff: AgentHandoff,
@@ -80,7 +94,7 @@ def check_auto_handoff(
         return TriggeredAutoHandoff()
 
     accum = accumulate_handoff_cost(state, handoff)
-    handoff_count = len(state.get("agent_handoffs", []))
+    handoff_count = _handoffs_since_last_trigger(state)
 
     reasons: list[str] = []
     if accum["tokens"] >= int(state.get("handoff_token_threshold", config["handoff_token_threshold"])):
@@ -88,7 +102,9 @@ def check_auto_handoff(
     if accum["turns"] >= int(state.get("handoff_turn_threshold", config["handoff_turn_threshold"])):
         reasons.append(f"accumulated turns {accum['turns']} >= threshold")
     if handoff_count >= int(state.get("handoff_count_threshold", config["handoff_count_threshold"])):
-        reasons.append(f"handoff count {handoff_count} >= threshold")
+        reasons.append(
+            f"handoff count {handoff_count} since the last auto handoff >= threshold"
+        )
     if not reasons:
         return TriggeredAutoHandoff()
 

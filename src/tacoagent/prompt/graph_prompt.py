@@ -100,6 +100,8 @@ needed by the planner and codeAgent.
 Rules:
 - Use WebSearchTool for factual research.
 - Prefer official or encyclopedia-style sources when available.
+- The scope carries the current `task_contract` (objective, acceptance criteria)
+  and `plan`; use them to decide what to research instead of guessing the goal.
 - Return a concise research summary and list the useful source URLs.
 - Do not write files or produce application code.
 """
@@ -122,6 +124,10 @@ Rules:
 - Use NotepadAppendTool to record durable findings, decisions, important files,
   blockers, and next-step context that should survive compression.
 - Use NotepadReadTool when you need to recover prior notes.
+- The scope carries versioned artifacts: `task_contract` (objective,
+  acceptance criteria, verification commands), `plan` (current steps) and
+  `current_step` (the last completed handoff). Treat `task_contract` as the
+  definition of done; do not re-derive the goal from chat history.
 - Recent task memories contain lightweight IDs. Use memory_get with an exact
   memory_id when detailed prior-task context is relevant.
 - BashTool already runs inside the workspace. Use relative paths, never "cd /workspace".

@@ -40,6 +40,10 @@ class HandoffScope(TypedDict, total=False):
     prior_handoff_summaries: list[str]
     last_error: str
     workspace_paths: list[str]
+    # 协调工件（裁剪版）：专家据此看到当前契约/计划/步骤，而不是自行重推目标
+    task_contract: dict[str, Any]
+    plan: dict[str, Any]
+    current_step: dict[str, Any]
 
 
 class HandoffCost(TypedDict, total=False):
@@ -66,7 +70,6 @@ class AgentHandoff(TypedDict, total=False):
     deliverables: HandoffDeliverable
     cost: HandoffCost
     scope: HandoffScope               # 传给 specialist 的完整 scope
-    scope_truncated: bool             # scope 是否被裁剪
     session_turn: int                 # supervisor session 序号
     turn_index: int                   # 本 supervisor 循环内的序号
     triggered_auto_handoff: bool      # 本次 handoff 是否触发了自动 handoff 检查

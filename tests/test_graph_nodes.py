@@ -615,6 +615,13 @@ class GraphNodeTests(unittest.TestCase):
             self.assertIn("session_turn", handoff)
             self.assertIn("turn_index", handoff)
             self.assertIn("triggered_auto_handoff", handoff)
+            # blockers 只允许出现在 deliverables 里（schema 不声明顶层字段）
+            self.assertNotIn("blockers", handoff)
+            self.assertNotIn("scope_truncated", handoff)
+        # 契约发布后，专家 scope 必须带上当前工件
+        code_handoff = result["agent_handoffs"][-1]
+        self.assertEqual(code_handoff["scope"]["task_contract"]["version"], 1)
+        self.assertIn("plan", code_handoff["scope"])
         self.assertEqual(result["supervisor_summary"], "Specialists completed the planned work.")
         # 工件交接：契约、计划、当前步骤都以带版本/哈希的结构化产物发布
         self.assertEqual(result["coordination_phase"], "implementing")
