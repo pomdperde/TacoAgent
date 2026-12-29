@@ -98,6 +98,34 @@ multi_agent_supervisor（压缩后重新规划下一轮）
 - Verifier 失败后只应委派缺失修复，避免整项任务重做。
 - SWE-bench runner 会设置 `disable_web_search=True`，防止基准答案泄漏。
 
+### 协调工件、证据门与失败路由
+
+多 agent 之间的交接不再依赖自然语言长文，而是四个带版本与内容哈希的结构化工件（`graph/coordination.py`）：
+
+| 工件 | 产生方 | 内容 |
+|---|---|---|
+| `task_contract` | supervisor 发布计划时 | 目标、验收标准、验证命令 |
+| `plan` | supervisor 每次改计划 | 计划摘要 + 步骤（id/content/status） |
+| `current_step` | 每次 specialist 返回 | agent、指令、状态、改动文件 |
+| `verdict` | verifier | passed、failure_class、原因、证据 |
+
+证据门：`coordination_phase` 按 `planning → implementing → verifying → done` 推进，只有 verifier 的 `verdict.passed` 能把本轮标成 `done`；失败但可重试回到 `implementing`，不可重试写 `stopped`。
+
+失败分类与路由（verifier 发布 `failure_class` / `failure_signature` / `failure_repeats` / `escalation_level` / `retry_decision`）：
+
+| failure_class | 含义 | 路由 |
+|---|---|---|
+| `environment` | 依赖/工具链缺失，命令 blocked/timed_out | 不重试，直接 final 并报告 |
+| `plan` | 还没有可用的生产改动 | 重新规划、缩小步骤后重试 |
+| `implementation` | 有生产改动但证据仍失败 | 只修失败证据对应的实现 |
+| `criteria` | 无法从证据观察成功 | 重试一次；仍不可观察则停止 |
+
+同一 `failure_signature` 连续出现 2 次即升级：第 1 次升级要求换策略（只给失败摘要），第 2 次升级直接停止并交还用户；`attempts >= max_attempts` 同样停止。因此“环境不可用”和“同一错误反复出现”都不会再空转 attempt。
+
+上下文隔离：verifier 的输入是契约、计划、验收标准、命令证据和工作区补丁，**不含** `last_actor_summary`（实现者自述）；重规划时 supervisor 同样只拿 `verdict.evidence` 与失败分类/次数。
+
+分步预算：supervisor 单次 pass 内 `max_specialist_calls`（默认 6）与 `max_step_seconds`（默认 180）来自 `step_budget`（可由 state 覆盖）；超出后工具直接拒绝并提示收敛，专家内部的 `deadline` 到点即退出；单次 pass 累计 token 达到 `actor_token_budget` 或实例 deadline 也会退出，全局仍由 `attempts/max_attempts` 兜底。
+
 适合：需要当前资料、来源链接、研究后实现，或任务天然可拆分为研究/编码阶段的工作。
 
 局限：

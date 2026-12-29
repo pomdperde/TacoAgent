@@ -64,11 +64,13 @@ def run_code_agent(
     max_loops: int = 15,
     specialist_scope: dict[str, Any] | None = None,
     handoff_seq: int | None = None,
+    deadline: float | None = None,
 ) -> dict[str, Any]:
     """Workspace-scoped implementation specialist with optional bounded scope.
 
     当 specialist_scope 不为 None 时，第一枪 HumanMessage 只用 scope + instruction，
     session_id 按 handoff_seq 隔离；messages 不回传给 supervisor（避免消息膨胀）。
+    ``deadline`` 是该步骤的墙钟上限（monotonic 时间戳），由协调层按步预算传入。
     """
     instruction = instruction.strip()
     if not instruction:
@@ -123,6 +125,9 @@ def run_code_agent(
 
     loop_started = monotonic()
     for _ in range(max_loops):
+        if deadline is not None and monotonic() >= deadline:
+            emit({"type": "step_deadline_reached", "node": "codeAgent"})
+            break
         response = stream_model(agent, messages, emit, node="codeAgent")
         messages.append(response)
         usage = getattr(response, "usage_metadata", None) or {}

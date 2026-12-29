@@ -13,7 +13,10 @@ from tacoagent.graph.context_compressor_node import context_compressor_node
 from tacoagent.graph.context_monitor_node import context_monitor_node
 from tacoagent.graph.final_node import final_node
 from tacoagent.graph.orchestration_config import OrchestrationConfig
-from tacoagent.graph.routing import multi_agent_decisions, verifier_route
+from tacoagent.graph.routing import (
+    multi_agent_decisions,
+    multi_agent_should_retry,
+)
 from tacoagent.graph.saver import process_checkpointer
 from tacoagent.graph.verifier_node import verifier_node
 from tacoagent.graph.multi_agent_supervisor_node import multi_agent_supervisor_node
@@ -24,13 +27,15 @@ from tacoagent.graph.entry_nodes import chat_responder_node, intent_router_node
 def multi_agent_verifier_node(state: TacoGraphState) -> dict[str, Any]:
     """Verifier plus the multi-agent retry hint.
 
-    The shared verifier only publishes a verdict. Here a retry always goes
-    through the compressor first, so an actionable failure records that the
-    next attempt belongs to the supervisor; only this profile reads the value.
+    The shared verifier only publishes a verdict and its failure routing. Here
+    an allowed retry always goes through the compressor first, so an actionable
+    failure records that the next attempt belongs to the supervisor; only this
+    profile reads the value. Environment failures and exhausted escalation are
+    terminal.
     """
     output = verifier_node(state)
     merged = {**node_view(state), **node_view(output)}
-    if verifier_route(merged) == "actor":
+    if multi_agent_should_retry(merged):
         return {**output, "context_next_node": "multi_agent_supervisor"}
     return output
 
@@ -84,6 +89,11 @@ def _translate_event(node: str, payload: dict[str, Any]) -> dict[str, Any]:
             "checks": payload.get("verification_checks", []),
             "results": payload.get("verification_results", []),
             "last_error": payload.get("last_error", ""),
+            "failure_class": payload.get("failure_class", ""),
+            "failure_repeats": payload.get("failure_repeats", 0),
+            "escalation_level": payload.get("escalation_level", 0),
+            "retry_decision": payload.get("retry_decision", {}),
+            "coordination_phase": payload.get("coordination_phase", ""),
         }
     if node == "final":
         return {"type": "final_answer", "content": payload.get("final_answer", "")}

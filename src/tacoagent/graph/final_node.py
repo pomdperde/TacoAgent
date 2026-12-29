@@ -13,4 +13,13 @@ def final_node(state: TacoGraphState) -> dict[str, str]:
     else:
         error = state.get("last_error", "No verifier reason was provided.").strip()
         content = f"Task did not pass verification after {attempts} attempt(s).\n\n{error}"
+        # Say why the loop stopped: retrying an environment blocker or an
+        # already-escalated failure would only burn budget.
+        failure_class = str(state.get("failure_class", "") or "")
+        if failure_class:
+            content += f"\n\nFailure class: {failure_class}"
+        decision = state.get("retry_decision")
+        action = str(decision.get("action", "")) if isinstance(decision, dict) else ""
+        if action and action != "supervisor_retry":
+            content += f"\nStop reason: {action}"
     return {"final_answer": content}

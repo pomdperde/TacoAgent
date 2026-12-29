@@ -10,6 +10,13 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from tacoagent.core.model import create_model
 from tacoagent.core.provider import ProviderClient
 from tacoagent.core.runtime import require_runtime
+from tacoagent.graph.coordination import (
+    artifact_payload,
+    assess_failure,
+    build_verdict_artifact,
+    retry_decision,
+    update_escalation,
+)
 from tacoagent.graph.node_utils import json_object, model_usage_event, stream_writer
 from tacoagent.graph.routing import verifier_route
 from tacoagent.graph.run_budget import RunBudget
@@ -57,6 +64,7 @@ def _required_failure_evidence(
 
 def verifier_node(state: TacoGraphState) -> dict[str, Any]:
     writer = stream_writer()
+    writer({"type": "coordination_phase", "node": "verifier", "phase": "verifying"})
     memory = MemoryService.from_state(state).emit(writer, node="verifier")
     budget = RunBudget.from_state(state)
     soft_budget, remaining_run = budget.verifier_soft_budget()
@@ -85,13 +93,16 @@ def verifier_node(state: TacoGraphState) -> dict[str, Any]:
         item.get("status") == "passed" for item in required_results
     )
     preliminary_feedback = build_verification_feedback(command_results)
+    # Context isolation: the verifier judges the contract, the plan, and the
+    # actual workspace — never the implementer's own account of its work.
     verifier_input = {
         "task": state.get("task", ""),
+        "task_contract": artifact_payload(state.get("task_contract")),
+        "plan": artifact_payload(state.get("plan_artifact")),
         "plan_summary": state.get("plan_summary", ""),
         "acceptance_criteria": state.get("acceptance_criteria", []),
         "verification_commands": state.get("verification_commands", []),
         "target_test_commands": required_commands,
-        "last_actor_summary": state.get("last_actor_summary", ""),
         "verification_results": preliminary_feedback,
         "patch_status": inspect_workspace_patch(require_runtime(state).workspace),
         "layered_memory": memory,
@@ -188,9 +199,50 @@ def verifier_node(state: TacoGraphState) -> dict[str, Any]:
         verification_status = "not_verified"
     else:
         verification_status = "failed"
+    attempts = int(state.get("attempts", 0)) + 1
+    assessment = (
+        {}
+        if passed
+        else assess_failure(
+            verification_status=verification_status,
+            results=command_results,
+            required_commands=required_commands,
+            missing_required=missing_required,
+            required_passed=required_passed,
+            patch_changed=bool(patch_status.get("production_files_changed")),
+        )
+    )
+    failure_class = str(assessment.get("failure_class", "") or "")
+    repeats, escalation = update_escalation(state, str(assessment.get("signature", "") or ""))
+    decision = retry_decision(
+        passed=passed,
+        failure_class=failure_class,
+        repeats=repeats,
+        escalation_level=escalation,
+        attempts=attempts,
+        max_attempts=int(state.get("max_attempts", 3) or 3),
+    )
+    verdict = build_verdict_artifact(
+        state.get("verdict") if isinstance(state.get("verdict"), dict) else None,
+        passed=passed,
+        failure_class=failure_class,
+        reason=reason,
+        evidence=str(assessment.get("evidence", "") or ""),
+    )
+    writer({
+        "type": "coordination_verdict",
+        "node": "verifier",
+        "passed": passed,
+        "failure_class": failure_class,
+        "repeats": repeats,
+        "escalation_level": escalation,
+        "next_action": decision.get("action", ""),
+        "verdict_version": verdict.get("version"),
+        "verdict_hash": verdict.get("hash"),
+    })
     return {
         "passed": passed,
-        "attempts": int(state.get("attempts", 0)) + 1,
+        "attempts": attempts,
         "verification_results": command_results,
         "verification_checks": checks,
         "verifier_summary": reason,
@@ -199,4 +251,14 @@ def verifier_node(state: TacoGraphState) -> dict[str, Any]:
         "last_error": last_error,
         "todos": todos,
         "patch_status": patch_status,
+        # Structured verdict + failure routing consumed by the coordinator.
+        "verdict": verdict,
+        "failure_class": failure_class,
+        "failure_signature": str(assessment.get("signature", "") or ""),
+        "failure_repeats": repeats,
+        "escalation_level": escalation,
+        "retry_decision": decision,
+        "coordination_phase": "done" if passed else (
+            "implementing" if decision.get("should_retry") else "stopped"
+        ),
     }

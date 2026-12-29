@@ -294,6 +294,62 @@ class DynamicMultiAgentGraphTests(unittest.TestCase):
         self.assertTrue(result["passed"])
         self.assertIn("completed and verified", result["final_answer"])
 
+    def test_environment_failure_is_terminal_for_the_multi_agent_graph(self) -> None:
+        visits: list[str] = []
+
+        def router(_state):
+            visits.append("intent_router")
+            return {"intent_route": "workflow"}
+
+        def supervisor(_state):
+            visits.append("multi_agent_supervisor")
+            return {"todos": [], "context_next_node": "verifier"}
+
+        def monitor(state):
+            visits.append("context_monitor")
+            return {
+                "context_should_compress": False,
+                "context_next_node": state.get("context_next_node", "verifier"),
+            }
+
+        def compressor(_state):
+            visits.append("context_compressor")
+            return {"context_should_compress": False}
+
+        def verifier(_state):
+            visits.append("verifier")
+            # Only an actionable failure may retry; an unavailable toolchain is
+            # reported instead of spending another attempt.
+            return {
+                "passed": False,
+                "attempts": 1,
+                "failure_class": "environment",
+                "last_error": "No module named foo",
+                "retry_decision": {
+                    "should_retry": False, "action": "report_environment",
+                },
+                "coordination_phase": "stopped",
+            }
+
+        with (
+            patch("tacoagent.workflow.multi_agent_workflow.intent_router_node", router),
+            patch("tacoagent.workflow.multi_agent_workflow.multi_agent_supervisor_node", supervisor),
+            patch("tacoagent.workflow.multi_agent_workflow.context_monitor_node", monitor),
+            patch("tacoagent.workflow.multi_agent_workflow.context_compressor_node", compressor),
+            patch("tacoagent.workflow.multi_agent_workflow.verifier_node", verifier),
+        ):
+            result = build_multi_agent_workflow().invoke(
+                {"task": "test", "attempts": 0, "max_attempts": 3}
+            )
+
+        self.assertEqual(
+            visits,
+            ["intent_router", "multi_agent_supervisor", "context_monitor", "verifier"],
+        )
+        self.assertFalse(result["passed"])
+        self.assertIn("Failure class: environment", result["final_answer"])
+        self.assertIn("Stop reason: report_environment", result["final_answer"])
+
     def test_chat_route_stops_before_the_supervisor(self) -> None:
         visits: list[str] = []
 

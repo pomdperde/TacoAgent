@@ -13,6 +13,14 @@ from tacoagent.agents.code_agent import run_code_agent
 from tacoagent.agents.search_agent import run_search_agent
 from tacoagent.core.model import create_model
 from tacoagent.graph.actor_progress import ProgressDetector
+from tacoagent.graph.coordination import (
+    artifact_payload,
+    build_plan_artifact,
+    build_step_artifact,
+    build_task_contract,
+    escalation_note,
+    step_budget,
+)
 from tacoagent.graph.handoff_gate import (
     apply_auto_handoff,
     check_auto_handoff,
@@ -88,6 +96,27 @@ def _append_handoff(
     return handoff
 
 
+def _record_step(
+    state: TacoGraphState,
+    *,
+    agent: str,
+    instruction: str,
+    status: str,
+    changed_files: list[str],
+) -> dict[str, Any]:
+    """Publish the current step artifact so peers see a structured result."""
+    previous = state.get("current_step")
+    step = build_step_artifact(
+        previous if isinstance(previous, dict) else None,
+        agent=agent,
+        instruction=instruction,
+        status=status,
+        changed_files=changed_files,
+    )
+    state["current_step"] = step
+    return step
+
+
 def _call_search_agent_tool(
     state: TacoGraphState,
     writer: Writer,
@@ -95,6 +124,7 @@ def _call_search_agent_tool(
     *,
     turn_index: int,
     session_turn: int,
+    deadline: float | None = None,
 ) -> dict[str, Any]:
     scope = build_search_scope(state, instruction)
     writer({
@@ -104,7 +134,7 @@ def _call_search_agent_tool(
     })
     result = run_search_agent(
         state, instruction, writer=writer,
-        specialist_scope=scope, handoff_seq=session_turn,
+        specialist_scope=scope, handoff_seq=session_turn, deadline=deadline,
     )
     summary = str(result.get("summary", ""))
     prior_notes = str(state.get("research_notes", "")).strip()
@@ -120,6 +150,10 @@ def _call_search_agent_tool(
     handoff = _append_handoff(
         state, to_agent="searchAgent", instruction=instruction, scope=scope,
         specialist_result=result, turn_index=turn_index, session_turn=session_turn,
+    )
+    _record_step(
+        state, agent="searchAgent", instruction=instruction,
+        status=str(handoff.get("status", "failed")), changed_files=[],
     )
     triggered = check_auto_handoff(state, handoff)
     if triggered:
@@ -142,6 +176,7 @@ def _call_code_agent_tool(
     *,
     turn_index: int,
     session_turn: int,
+    deadline: float | None = None,
 ) -> dict[str, Any]:
     scope = build_code_scope(state, instruction)
     writer({
@@ -151,7 +186,7 @@ def _call_code_agent_tool(
     })
     result = run_code_agent(
         state, instruction, writer=writer,
-        specialist_scope=scope, handoff_seq=session_turn,
+        specialist_scope=scope, handoff_seq=session_turn, deadline=deadline,
     )
     summary = str(result.get("summary", ""))
     state["todos"] = result.get("todos", state.get("todos", []))
@@ -160,6 +195,11 @@ def _call_code_agent_tool(
     handoff = _append_handoff(
         state, to_agent="codeAgent", instruction=instruction, scope=scope,
         specialist_result=result, turn_index=turn_index, session_turn=session_turn,
+    )
+    changed = list((handoff.get("deliverables") or {}).get("files_changed", []) or [])
+    _record_step(
+        state, agent="codeAgent", instruction=instruction,
+        status=str(handoff.get("status", "failed")), changed_files=changed,
     )
     triggered = check_auto_handoff(state, handoff)
     if triggered:
@@ -195,6 +235,34 @@ def multi_agent_supervisor_node(state: TacoGraphState) -> dict[str, Any]:
         node="multi_agent_supervisor",
         include_specialist_context=True,
     )
+    failure_class = str(state.get("failure_class", "") or "")
+    failure_repeats = int(state.get("failure_repeats", 0) or 0)
+    escalation_level = int(state.get("escalation_level", 0) or 0)
+    verdict = artifact_payload(state.get("verdict"))
+    if failure_class:
+        # Context isolation: a replan receives the failure summary only, never
+        # the previous implementer's account of why the code should be right.
+        planner_input["failure"] = {
+            "class": failure_class,
+            "repeats": failure_repeats,
+            "escalation_level": escalation_level,
+            "evidence": str(verdict.get("evidence", ""))[:700],
+            "directive": escalation_note(
+                failure_class=failure_class,
+                repeats=failure_repeats,
+                escalation_level=escalation_level,
+                evidence="",
+            ),
+        }
+    writer({
+        "type": "coordination_step",
+        "node": "multi_agent_supervisor",
+        "phase": "implementing",
+        "failure_class": failure_class,
+        "failure_repeats": failure_repeats,
+        "escalation_level": escalation_level,
+        "attempt": int(state.get("attempts", 0) or 0) + 1,
+    })
     working: TacoGraphState = dict(state)
     working["todos"] = deepcopy(state.get("todos", []))
     working["sources"] = deepcopy(state.get("sources", []))
@@ -203,36 +271,77 @@ def multi_agent_supervisor_node(state: TacoGraphState) -> dict[str, Any]:
     working["handoff_cost_accum"] = dict(state.get("handoff_cost_accum") or {})
     working["handoff_auto_trigger_count"] = int(state.get("handoff_auto_trigger_count", 0) or 0)
     working["handoff_session_snapshot"] = str(state.get("handoff_session_snapshot", "") or "")
+    working["task_contract"] = dict(state.get("task_contract") or {})
+    working["plan_artifact"] = dict(state.get("plan_artifact") or {})
     plan_written = False
     # supervisor 循环内的序号（每次 session_turn 重置）
     turn_index = 0
     # 上一次 auto_handoff 之后新 session 里的序号
     session_local_turn = 0
+    # Per-step budget: one supervisor pass may not spend unlimited specialist
+    # calls or wall-clock time, independently of the global attempt cap.
+    step_caps = step_budget(state)
+    budget = RunBudget.from_state(state)
+    specialist_calls = 0
+
+    def _step_deadline() -> float | None:
+        expiry = monotonic() + float(step_caps["max_step_seconds"])
+        if budget.run_deadline:
+            expiry = min(expiry, budget.run_deadline - budget.verifier_reserve_seconds)
+        return expiry
+
+    def _step_exhausted() -> dict[str, Any] | None:
+        if specialist_calls < step_caps["max_specialist_calls"]:
+            return None
+        writer({
+            "type": "step_budget_exhausted",
+            "node": "multi_agent_supervisor",
+            "used": specialist_calls,
+            "limit": step_caps["max_specialist_calls"],
+        })
+        return {
+            "ok": False,
+            "error": (
+                f"Per-step budget of {step_caps['max_specialist_calls']} specialist "
+                "calls is exhausted. Stop delegating, summarize what is done, and "
+                "let the verifier judge the current workspace."
+            ),
+        }
 
     def call_search_agent(instruction: str) -> dict[str, Any]:
+        nonlocal turn_index, session_local_turn, specialist_calls
         if not plan_written:
             return {"ok": False, "error": "TodoWriteTool must be called before delegation"}
         if working.get("disable_web_search"):
             return {"ok": False, "error": "Web search is disabled for this run"}
-        nonlocal turn_index, session_local_turn
+        exhausted = _step_exhausted()
+        if exhausted:
+            return exhausted
         turn_index += 1
         session_local_turn += 1
+        specialist_calls += 1
         session_turn = _current_session_turn(working)
         return _call_search_agent_tool(
             working, writer, instruction,
             turn_index=turn_index, session_turn=session_turn,
+            deadline=_step_deadline(),
         )
 
     def call_code_agent(instruction: str) -> dict[str, Any]:
+        nonlocal turn_index, session_local_turn, specialist_calls
         if not plan_written:
             return {"ok": False, "error": "TodoWriteTool must be called before delegation"}
-        nonlocal turn_index, session_local_turn
+        exhausted = _step_exhausted()
+        if exhausted:
+            return exhausted
         turn_index += 1
         session_local_turn += 1
+        specialist_calls += 1
         session_turn = _current_session_turn(working)
         return _call_code_agent_tool(
             working, writer, instruction,
             turn_index=turn_index, session_turn=session_turn,
+            deadline=_step_deadline(),
         )
 
     search_tool = StructuredTool.from_function(
@@ -257,7 +366,6 @@ def multi_agent_supervisor_node(state: TacoGraphState) -> dict[str, Any]:
     # The supervisor loop shares the run's budget instead of a bare turn count:
     # the instance deadline can end it, and repeated identical handoffs count as
     # no progress rather than silently burning the remaining turns.
-    budget = RunBudget.from_state(state)
     max_turns = min(SUPERVISOR_MAX_TURNS, budget.actor_max_turns)
     detector = ProgressDetector(no_progress_turn_limit=budget.no_progress_turn_limit)
     deadline = budget.run_deadline
@@ -267,16 +375,23 @@ def multi_agent_supervisor_node(state: TacoGraphState) -> dict[str, Any]:
         "node": "multi_agent_supervisor",
         "max_turns": max_turns,
         "no_progress_turn_limit": budget.no_progress_turn_limit,
+        "token_budget": budget.actor_token_budget,
+        "max_specialist_calls": step_caps["max_specialist_calls"],
+        "max_step_seconds": step_caps["max_step_seconds"],
         "deadline_set": bool(deadline),
         "remaining_seconds": round(budget.remaining() or 0.0, 3),
     })
     output_messages: list[Any] = []
     summary = ""
     model_turns = 0
+    tokens_used = 0
 
     for _ in range(max_turns):
         if deadline and monotonic() >= deadline:
             exit_reason = "instance_time_budget"
+            break
+        if tokens_used >= budget.actor_token_budget:
+            exit_reason = "token_budget"
             break
         model_turns += 1
         steer = _take_steer(state)
@@ -294,6 +409,8 @@ def multi_agent_supervisor_node(state: TacoGraphState) -> dict[str, Any]:
         response = stream_model(agent, messages, writer, node="multi_agent_supervisor")
         messages.append(response)
         output_messages.append(response)
+        usage = getattr(response, "usage_metadata", None) or {}
+        tokens_used += int(usage.get("total_tokens", 0) or 0)
         summary = response.content if isinstance(response.content, str) else str(response.content)
         calls = getattr(response, "tool_calls", None) or []
         if not calls:
@@ -307,9 +424,30 @@ def multi_agent_supervisor_node(state: TacoGraphState) -> dict[str, Any]:
             result = invoke_tool(by_name.get(name), args)
             if name == todo_tool.name and isinstance(result, dict) and result.get("todos"):
                 plan_written = True
-                apply_plan_result(
+                plan = apply_plan_result(
                     working, result, repository=planner_input.get("repository")
                 )
+                # Hand the next agent a versioned contract and plan instead of
+                # making it re-derive the goal from the conversation.
+                working["task_contract"] = build_task_contract(
+                    working.get("task_contract") or None,
+                    objective=str(plan.get("plan_summary") or state.get("task", "")),
+                    acceptance_criteria=list(working.get("acceptance_criteria", [])),
+                    verification_commands=list(working.get("verification_commands", [])),
+                )
+                working["plan_artifact"] = build_plan_artifact(
+                    working.get("plan_artifact") or None,
+                    plan_summary=str(plan.get("plan_summary", "")),
+                    todos=list(working.get("todos", [])),
+                )
+                writer({
+                    "type": "coordination_artifacts",
+                    "node": "multi_agent_supervisor",
+                    "contract_version": working["task_contract"].get("version"),
+                    "contract_hash": working["task_contract"].get("hash"),
+                    "plan_version": working["plan_artifact"].get("version"),
+                    "plan_hash": working["plan_artifact"].get("hash"),
+                })
             added = list(working.get("messages", []))[before_len:]
             output_messages.extend(added)
             tool_message = ToolMessage(
@@ -335,6 +473,8 @@ def multi_agent_supervisor_node(state: TacoGraphState) -> dict[str, Any]:
         "reason": exit_reason,
         "model_turns": model_turns,
         "handoff_turns": turn_index,
+        "tokens_used": tokens_used,
+        "specialist_calls": specialist_calls,
         "no_progress_turns": detector.no_progress_turns,
         "remaining_seconds": round(budget.remaining() or 0.0, 3),
     })
@@ -357,4 +497,9 @@ def multi_agent_supervisor_node(state: TacoGraphState) -> dict[str, Any]:
         "handoff_cost_accum": working.get("handoff_cost_accum", {}),
         "handoff_auto_trigger_count": working.get("handoff_auto_trigger_count", 0),
         "handoff_session_snapshot": working.get("handoff_session_snapshot", ""),
+        # 工件交接：契约、计划、当前步骤，供 verifier 与下一轮 supervisor 使用
+        "task_contract": working.get("task_contract", state.get("task_contract", {})),
+        "plan_artifact": working.get("plan_artifact", state.get("plan_artifact", {})),
+        "current_step": working.get("current_step", state.get("current_step", {})),
+        "coordination_phase": "implementing",
     }

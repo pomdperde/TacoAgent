@@ -1,7 +1,7 @@
 # TacoAgent 技术栈、底层机制与架构详解（2026-12-27 复核版）
 
 > 复核口径：以当前工作区源码 `src/tacoagent/` 为唯一事实来源，逐文件核对常量、分支与数据结构；不再沿用历史文档中的估算值。
-> 代码规模：**102 个 Python 文件、12,885 行**（`src/tacoagent/`）；测试 **51 个测试文件、336 项用例**（`pytest --collect-only`）。
+> 代码规模：**102 个 Python 文件、14,966 行**（`src/tacoagent/`）；测试 **51 个测试文件、353 项用例**（`pytest --collect-only`）。
 > 关联文档：`docs/WORKFLOWS.md`（编排选型）、`docs/SANDBOX.md`（六层沙箱）、`docs/LANGGRAPH_1_2.md`（图 API 对齐）、`docs/FILE_ROLLBACK.md`、`docs/MULTI_USER_SESSIONS.md`。
 > 数值标注均来自代码常量；标注「实验值」的来自 `docs/SWE_BENCH_*` 与 `.swe-official/*`。
 
@@ -237,7 +237,7 @@ evals/      SWE-bench runner、工作流对比、记忆 A/B、DeepEval 集成
 
 ### 3.2 状态模型
 
-`TacoGraphState` = 7 个领域 `TypedDict` 多继承 + `context` 通道：
+`TacoGraphState` = 8 个领域 `TypedDict` 多继承 + `context` 通道：
 
 | 分组 | 主要字段 |
 |---|---|
@@ -245,6 +245,7 @@ evals/      SWE-bench runner、工作流对比、记忆 A/B、DeepEval 集成
 | `VerificationState` | `verification_commands`、`target_test_commands`、`verification_results`、`actor_verification_results`、`verification_docker_image`、`verification_checks`、`verification_status`、`verification_feedback`、`require_production_patch`、`passed`、`approval_decision` |
 | `ContextState`（`context` 通道） | `research_notes`、`sources`、`session_context`、`context_summary`、token 计数/上限/预留/比例/保留量、双阈值、`context_should_*`、`context_next_node`、`compression_events`、`memory_profile_mode`、`memory_semantic_recall` |
 | `HandoffState` | `agent_handoffs`、三个 `*_summary`、`session_id/turn`、handoff 三阈值与累计、`handoff_session_snapshot`、`handoff_auto_trigger_count` |
+| `CoordinationState` | `coordination_phase`、四个工件 `task_contract/plan_artifact/current_step/verdict`、`failure_class/failure_signature/failure_repeats/escalation_level`、`retry_decision`、`step_budget` |
 | `ReactState` | `react_token_usage`、`react_max_loops` |
 | `BudgetState` | actor/planner/verifier 时间预算、`actor_token_budget`、`actor_max_turns`、收敛/无进展额度、`run_deadline_monotonic` |
 | `IntentState` | `intent_route/reason/confidence`、`chat_response`、`force_workflow`、`disable_web_search` |
@@ -264,7 +265,7 @@ evals/      SWE-bench runner、工作流对比、记忆 A/B、DeepEval 集成
 - **声明式 DAG**：`WorkflowTopology(nodes, observed, entry, edges, conditional, failure_node, node_defaults, approval_hop)` + `build_graph()`，用于 single-agent 与 react。
 - **动态图**：`DynamicTopology(nodes, entry, failure_node, node_defaults)` + `build_dynamic_graph()`，用于 multi-agent。图里只有 `START → entry` 一条静态边，节点返回 `Command(update=..., goto=...)`；`routing.multi_agent_decisions()` 提供每个节点的下一跳判定，`build_dynamic_graph` 负责把普通 `dict` 输出节点包装成 `Command`（先合并刚发布的状态再查表）。新增/调整协作顺序只改 decisions 表，不动拓扑声明。
 
-multi-agent 的 verifier 失败语义：`multi_agent_target` 把可重试的失败指向 `context_compressor`，`workflow/multi_agent_workflow.py` 的 verifier 包装在失败时发布 `context_next_node="multi_agent_supervisor"`，压缩节点据此把控制权交回 supervisor，下一轮在压缩后的上下文里重新规划。共享的 `verifier_node` 本身仍只发布判定，single-agent 的 verifier 路由不受影响。
+multi-agent 的 verifier 失败语义：verifier 发布 `retry_decision`（由 `failure_class` + 重复次数 + `escalation_level` + `attempts` 推导），`routing.multi_agent_should_retry()` 只在该决策允许时把控制权交给 `context_compressor`；`workflow/multi_agent_workflow.py` 的 verifier 包装在可重试时发布 `context_next_node="multi_agent_supervisor"`，压缩节点据此把控制权交回 supervisor，下一轮在压缩后的上下文里重新规划。environment 失败、额度耗尽、重复升级都直接进 `final`。共享的 `verifier_node` 本身仍只发布判定，single-agent 的 `verifier_route` 不受影响。
 
 两种装配都只接收节点实现映射，因此测试对节点函数的 patch 仍然生效；动态图会自动观测所有实现节点（failure 节点除外，它保持终端并只由错误处理器进入）。
 
@@ -549,6 +550,14 @@ else: exit_reason = TURN_LIMIT
 
 输出 `verification_status ∈ {passed, failed, blocked, timed_out, not_verified}`、`verification_feedback`（失败命令证据 + 失败检查项 + 推荐指令）、`last_error`（目标测试失败时附带**具体失败断言行**，如 ImportError/FAILED 行）。通过时把所有非 `blocked` 的 TODO 标记完成。`attempts` 每次 verifier 结束 +1，达到 `max_attempts` 后路由到 `final`。
 
+失败时 verifier 还发布结构化判定与失败路由（`graph/coordination.py`）：
+
+- `verdict` 工件：`{passed, failure_class, reason, evidence}` + `version/hash`，`evidence` 是失败命令的可执行证据行（≤700 字符）。
+- `failure_class ∈ {environment, plan, implementation, criteria}`：`environment` = 依赖/工具链缺失或命令 blocked/timed_out；`plan` = 没有可用的生产改动；`implementation` = 有生产改动但证据仍失败；`criteria` = 无法从现有证据观察成功。
+- `failure_signature` 是「失败类 + 失败命令 + 归一化证据」的哈希；同一签名连续出现 2 次即 `escalation_level +1`（第 1 次要求换策略，第 2 次停止并交还用户）。
+- `retry_decision = {should_retry, action, reason}`：`environment`、`attempts ≥ max_attempts`、`escalation_level ≥ 2`、`criteria` 重复 2 次都返回 `should_retry=False`，multi-agent 因此直接进 `final`，不再无脑重试。
+- 上下文隔离：verifier 的模型输入是 `task_contract`、`plan`、验收标准、命令证据和 `patch_status`，**不含** `last_actor_summary`。
+
 `patch_status.inspect_workspace_patch` 用 `git status --porcelain` 判断是否有补丁，并区分 production 文件与辅助产物（`tests/`、`docs/`、`.github/`、`*.md`、`_fix_*`、`debug_*`、`*.log/.tmp/.bak` 等不算生产改动）。
 
 ### 4.9 multi-agent 协作与自动换段
@@ -558,7 +567,11 @@ else: exit_reason = TURN_LIMIT
 - **专家独立上下文**：`searchAgent` 只拿 `WebSearchTool`；`codeAgent` 拿工作区工具 + `TodoUpdateTool`，会话号形如 `codeAgent-<seq>|<session_id>`，内部消息**不回灌** supervisor。codeAgent 每 15 轮上限，检测到已有生产改动后累计只读调用 ≥ 收敛额度（默认 4）即提示收敛；todos 会持久化到 `TODO.md`。
 - **交接记录结构**：`from_agent/to_agent/instruction/status/summary/deliverables(files_changed, tests_run, notes, blockers)/cost(turns, tokens, elapsed_ms)/scope/session_turn/turn_index/triggered_auto_handoff`，并保留旧 `result` 兼容字段。
 - **阈值自动换段**（`handoff_gate`）：累计 tokens ≥ 2,500、累计 turns ≥ 6、或 handoff 次数 ≥ 4 时，把最近 12 条交接压成 snapshot（summary 220 字符、指令 160 字符），重置累计、`session_turn +1`，下一批专家拿到干净 scope。
-- **supervisor 预算**：循环上限 `min(12, actor_max_turns)`，每轮检查实例 deadline（multi-agent 当前未注入 deadline，见 8 节），完全相同 handoff/计划不计进展，连续无进展即退出；退出原因写在 `supervisor_exit`，起点写 `supervisor_budget`。prompt 中 `sources` 只喂最近 20 条并记录省略数。
+- **工件交接**（`graph/coordination.py`）：agent 之间传的是带 `version/hash` 的结构化产物，而不是自然语言长文——`task_contract`（目标 + 验收标准 + 验证命令，supervisor 发布计划时生成）、`plan`（summary + 步骤 id/content/status）、`current_step`（每次 specialist 返回时记录 agent/instruction/status/changed_files）、`verdict`（verifier 判定）。`coordination_phase` 走 `planning → implementing → verifying → done/stopped`，只有 `verdict.passed` 能让本轮进入 `done`。
+- **失败分类路由**：verifier 发布 `failure_class`（environment / plan / implementation / criteria）、`failure_signature`、`failure_repeats`、`escalation_level`、`retry_decision`；`routing.multi_agent_should_retry()` 只在该决策允许时把 verifier 接回 `context_compressor → supervisor`，environment、额度和升级耗尽都直接终局。同一失败重复 2 次要求换策略，再重复则停止交还用户。
+- **重规划上下文隔离**：supervisor 只从 `verdict.evidence` + `failure_class/repeats/escalation_level` 和 `last_error` 得到失败摘要，不接收实现者自述（`last_actor_summary` 只写 final 报告）。
+- **分步预算**：supervisor 单次 pass 内 `step_budget.max_specialist_calls`（默认 6）用尽后工具直接拒绝并提示收敛，`max_step_seconds`（默认 180s）作为 `deadline` 传入 `run_code_agent`/`run_search_agent`，专家循环到点即退出；全局仍由 `attempts/max_attempts` 兜底。
+- **supervisor 预算**：循环上限 `min(12, actor_max_turns)`，单次 pass 累计 token 达到 `actor_token_budget` 即退出（`reason=token_budget`），每轮检查实例 deadline（multi-agent 当前未注入 deadline，见 8 节；单步 deadline 由 `step_budget` 提供），完全相同 handoff/计划不计进展，连续无进展即退出；退出原因、token 与 specialist 调用数写在 `supervisor_exit`，起点写 `supervisor_budget`。prompt 中 `sources` 只喂最近 20 条并记录省略数。
 
 ### 4.10 ReAct 模式
 
@@ -572,8 +585,8 @@ else: exit_reason = TURN_LIMIT
 | 2 编辑策略 | `actor_policy._tool_policy_rejection` | 改测试/夹具/测试配置/`.github`、绝对路径、空路径、截断响应 |
 | 3 执行隔离 | `command_run` 后端选择 | `container`（强制，缺失即失败）/ `local`（仅进程内加固）/ `auto`（有镜像且 Docker 可达则容器，否则本地回退）。本地层：Windows Job Object（`KILL_ON_JOB_CLOSE`、进程数、单进程/整 job 内存、可选 CPU 硬上限）或 POSIX cgroup v2（`memory.max`、`memory.swap.max=0`、`pids.max`、`cgroup.kill`） |
 | 4 命令审批 | `core/approval.RISK_PATTERNS` + `ApprovalScope` | `pip install`、`uv add/sync/pip install`、`npm/pnpm/yarn install 与 add`、`curl/wget`、`uvicorn`、`python -m http.server`；模式 `inline/auto/deny/interrupt`；`interrupt` 仅放行审批节点批准过的计划命令 |
-| 5 写入回滚 | `FileJournal` | 版本指纹不一致 → `conflict` 不覆盖；硬链接/符号链接/目录联接拒绝；`.git/.tacoagent` 禁写；`O_EXCL` 不覆盖并发写入 |
-| 6 并发与身份 | `workspace_lease` + `SessionSpace` | 同一工作区并发写 → `SessionBusyError`；会话归属不符/链接目录 → `PermissionError` |
+| 5 写入回滚 | `FileJournal` | 版本指纹不一致 → `conflict` 不覆盖；硬链接/符号链接/目录联接拒绝；`.git/.tacoagent` 禁写；`O_EXCL` 不覆盖并发写入；日志写入与捕获用 `os.replace`/`os.rename` 原子落盘，遇 Windows 扫描器瞬时 `PermissionError` 按 0.05→0.8s 退避重试 |
+| 6 并发与身份 | `workspace_lease` + `SessionSpace` | 同一工作区并发写 → `SessionBusyError`；会话归属不符/链接目录 → `PermissionError`；会话树发布优先原子重命名，瞬时锁重试后回退为复制，失败清理不掩盖原始错误 |
 
 补充加固：
 - 子进程环境变量过滤（`API_KEY/SECRET/TOKEN/PASSWORD/CREDENTIAL/PRIVATE_KEY/ACCESS_KEY/AUTH_TOKEN/COOKIE/SSH_AUTH_SOCK/GIT_ASKPASS`），并注入 `PYTHONIOENCODING=utf-8`。
@@ -804,7 +817,7 @@ else: exit_reason = TURN_LIMIT
 | Actor 与策略 | `graph/actor_node.py`、`actor_policy.py`、`actor_budget.py`、`actor_progress.py`、`actor_context.py` |
 | 验证闭环 | `graph/verifier_node.py`、`verification_env.py`、`verification_plan.py`、`verification_feedback.py`、`patch_status.py` |
 | 上下文管理 | `graph/context_monitor_node.py`、`context_compressor_node.py`、`elision.py` |
-| 多 Agent 协作 | `graph/multi_agent_supervisor_node.py`、`handoff_gate.py`、`handoff_scope.py`、`agents/*` |
+| 多 Agent 协作 | `graph/multi_agent_supervisor_node.py`、`graph/coordination.py`、`handoff_gate.py`、`handoff_scope.py`、`agents/*` |
 | 规划 | `graph/single_agent_planner_node.py`、`planner_support.py`、`planner_budget.py`、`repo_probe.py` |
 | 运行时与 provider | `core/runtime.py`、`core/provider.py`、`core/model.py` |
 | 持久化与回放 | `core/run_log.py`、`core/checkpoint.py`、`core/codec.py`、`core/trace.py` |

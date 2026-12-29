@@ -84,6 +84,22 @@ def verifier_route(state: TacoGraphState) -> str:
     return "actor"
 
 
+def multi_agent_should_retry(state: TacoGraphState | dict[str, Any]) -> bool:
+    """Whether the verifier's failure routing allows another supervisor pass.
+
+    The verifier publishes a structured decision (failure class, repetition
+    count, escalation level). Runs that only publish the legacy verdict fall
+    back to ``verifier_route`` so the older graph behaviour is preserved.
+    """
+    view = _view(state)
+    if view.get("passed"):
+        return False
+    decision = view.get("retry_decision")
+    if isinstance(decision, dict) and "should_retry" in decision:
+        return bool(decision["should_retry"])
+    return verifier_route(view) == "actor"
+
+
 def _multi_agent_context_target(state: dict[str, Any]) -> str:
     """Resume point after the context pipeline, in multi-agent node names."""
     if state.get("passed"):
@@ -119,7 +135,7 @@ def multi_agent_target(
     if node == "context_compressor":
         return _multi_agent_context_target(view)
     if node == "verifier":
-        return "context_compressor" if verifier_route(view) == "actor" else "final"
+        return "context_compressor" if multi_agent_should_retry(view) else "final"
     return END
 
 

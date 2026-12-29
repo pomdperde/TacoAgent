@@ -199,6 +199,31 @@ class BudgetState(TypedDict, total=False):
     run_deadline_monotonic: float
 
 
+class Artifact(TypedDict, total=False):
+    """Versioned handoff payload; agents exchange these instead of prose."""
+
+    kind: str
+    version: int
+    hash: str
+    payload: dict[str, Any]
+
+
+class CoordinationState(TypedDict, total=False):
+    """Artifact handshake, evidence gate, and failure routing."""
+
+    coordination_phase: str  # "planning" | "implementing" | "verifying" | "done" | "stopped"
+    task_contract: Artifact
+    plan_artifact: Artifact
+    current_step: Artifact
+    verdict: Artifact
+    failure_class: str
+    failure_signature: str
+    failure_repeats: int
+    escalation_level: int
+    retry_decision: dict[str, Any]
+    step_budget: dict[str, int]
+
+
 class IntentState(TypedDict, total=False):
     """Entry-router decision and direct-chat result."""
 
@@ -221,6 +246,7 @@ class TacoGraphState(
     ReactState,
     BudgetState,
     IntentState,
+    CoordinationState,
 ):
     """Persist context in one channel. Nodes receive a flat compatibility view."""
 

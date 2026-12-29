@@ -463,6 +463,60 @@ class GraphNodeTests(unittest.TestCase):
         self.assertEqual(result["actor_usage"]["turns"], 1)
         self.assertNotIn("actor_phase_usage", result)
 
+    def test_supervisor_refuses_delegation_after_the_step_budget(self) -> None:
+        responses = [
+            AIMessage(
+                content="",
+                tool_calls=[{
+                    "id": "plan", "name": "TodoWriteTool",
+                    "args": {
+                        "plan_summary": "one step only",
+                        "todos": [{"id": "todo-1", "content": "Build", "status": "pending", "note": ""}],
+                        "acceptance_criteria": ["verified"],
+                        "verification_commands": ["python -m unittest"],
+                    },
+                }],
+            ),
+            AIMessage(content="", tool_calls=[{
+                "id": "code-1", "name": "CallCodeAgentTool",
+                "args": {"instruction": "first step"},
+            }]),
+            AIMessage(content="", tool_calls=[{
+                "id": "code-2", "name": "CallCodeAgentTool",
+                "args": {"instruction": "second step"},
+            }]),
+            AIMessage(content="budget reached"),
+        ]
+        code_result = {
+            "ok": True, "summary": "step done", "todos": [], "messages": [],
+            "tool_events": [], "patch_status": {"production_files_changed": ["widget.py"]},
+        }
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch(
+                "tacoagent.graph.multi_agent_supervisor_node.create_model",
+                return_value=FakeBoundModel(responses),
+            ),
+            patch(
+                "tacoagent.graph.multi_agent_supervisor_node.run_code_agent",
+                return_value=code_result,
+            ) as run_code,
+        ):
+            result = multi_agent_supervisor_node({
+                "task": "build it",
+                "runtime": RuntimeState(directory),
+                "step_budget": {"max_specialist_calls": 1},
+            })
+
+        self.assertEqual(run_code.call_count, 1)
+        refusals = [
+            event for event in result["messages"]
+            if getattr(event, "name", "") == "CallCodeAgentTool"
+            and "budget" in str(getattr(event, "content", ""))
+        ]
+        self.assertTrue(refusals)
+        self.assertEqual(result["coordination_phase"], "implementing")
+
     def test_supervisor_planner_delegates_search_then_code(self) -> None:
         responses = [
             AIMessage(
@@ -562,6 +616,16 @@ class GraphNodeTests(unittest.TestCase):
             self.assertIn("turn_index", handoff)
             self.assertIn("triggered_auto_handoff", handoff)
         self.assertEqual(result["supervisor_summary"], "Specialists completed the planned work.")
+        # 工件交接：契约、计划、当前步骤都以带版本/哈希的结构化产物发布
+        self.assertEqual(result["coordination_phase"], "implementing")
+        self.assertEqual(result["task_contract"]["kind"], "task_contract")
+        self.assertEqual(
+            result["task_contract"]["payload"]["acceptance_criteria"], ["verified"]
+        )
+        self.assertEqual(
+            result["plan_artifact"]["payload"]["steps"][0]["id"], "todo-1"
+        )
+        self.assertEqual(result["current_step"]["payload"]["agent"], "codeAgent")
 
     def test_verifier_combines_review_and_command_results(self) -> None:
         review = AIMessage(
