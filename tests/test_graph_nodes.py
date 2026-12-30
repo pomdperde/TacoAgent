@@ -349,6 +349,40 @@ class GraphNodeTests(unittest.TestCase):
         self.assertEqual(len(blocked), 1)
         self.assertIn("Absolute paths", blocked[0].content)
 
+    def test_actor_pauses_discovery_until_production_edit(self) -> None:
+        offered = []
+
+        class RecordingModel(FakeBoundModel):
+            def bind_tools(self, tools):
+                offered.append({tool.name for tool in tools})
+                return super().bind_tools(tools)
+
+        model = RecordingModel([
+            AIMessage(content="", usage_metadata={"input_tokens": 79, "output_tokens": 1, "total_tokens": 80},
+                      tool_calls=[{"id": "read", "name": "file_read", "args": {"file_path": "a.py"}}]),
+            AIMessage(content="", usage_metadata={"input_tokens": 5, "output_tokens": 1, "total_tokens": 6},
+                      tool_calls=[{"id": "edit", "name": "file_edit", "args": {
+                          "file_path": "a.py", "mode": "exact", "old_text": "x = 1", "new_text": "x = 2",
+                      }}]),
+            AIMessage(content="done"),
+        ])
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory, "a.py")
+            path.write_text("x = 1")
+            def status(_workspace):
+                return {"production_files_changed": path.read_text().strip() == "x = 2"}
+
+            with patch("tacoagent.graph.actor_node.create_model", return_value=model), patch(
+                "tacoagent.graph.actor_node.inspect_workspace_patch", side_effect=status
+            ):
+                actor_node({"task": "fix", "runtime": RuntimeState(directory), "todos": [],
+                            "require_production_patch": True, "actor_token_budget": 100})
+            self.assertEqual(path.read_text().strip(), "x = 2")
+        self.assertIn("explorer", offered[0])
+        self.assertNotIn("explorer", offered[1])
+        self.assertTrue({"file_read", "file_edit", "test_runner"} <= offered[1])
+        self.assertIn("explorer", offered[2])
+
     def test_actor_allows_many_read_turns_before_edit(self) -> None:
         responses = []
         with tempfile.TemporaryDirectory() as directory:

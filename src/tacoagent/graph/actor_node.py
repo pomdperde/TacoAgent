@@ -17,7 +17,8 @@ from tacoagent.graph.actor_budget import (
     _extend_soft_deadline,
     _provider_call_timeout,
 )
-from tacoagent.graph.actor_context import compact_actor_messages
+from tacoagent.graph.exploration import DISCOVERY, ExplorationGuard
+from tacoagent.graph.actor_context import ACTOR_CONTEXT_TOKEN_LIMIT, compact_actor_messages
 from tacoagent.graph.actor_exit import ActorExitReason
 from tacoagent.graph.actor_policy import (
     EDIT_TOOLS,
@@ -199,6 +200,7 @@ def actor_node(state: TacoGraphState) -> dict[str, Any]:
         max_retries=1,
         factory=create_model,
     )
+    guard = ExplorationGuard() if state.get("require_production_patch") else None
     tokens_used = 0
     turn_count = 0
     progress = ProgressDetector(no_progress_turn_limit=budget.no_progress_turn_limit)
@@ -270,7 +272,10 @@ def actor_node(state: TacoGraphState) -> dict[str, Any]:
             actor_remaining=max(1.0, maximum_deadline - now),
             run_remaining=run_remaining,
         )
-        agent = provider.build(tools=tools)
+        active_tools = tools
+        if guard and guard.reserved:
+            active_tools = [tool for tool in tools if tool.name not in DISCOVERY]
+        agent = provider.build(tools=active_tools)
         provider_started = monotonic()
         try:
             response = stream_model(agent, messages, writer, node="actor")
@@ -357,6 +362,8 @@ def actor_node(state: TacoGraphState) -> dict[str, Any]:
                         str(bounded_args.get("command", "")),
                         timeout=int(bounded_args.get("timeout_seconds", 60) or 60),
                     )
+                elif guard and guard.reserved and name in DISCOVERY:
+                    result = {"ok": False, "error": "Discovery paused. Use a focused file_read or edit."}
                 else:
                     result = invoke_tool(by_name.get(name), bounded_args)
                 if progress.record_tool_result(name, bounded_args, result):
@@ -397,11 +404,24 @@ def actor_node(state: TacoGraphState) -> dict[str, Any]:
                 consecutive_policy_blocks = 0
                 break
 
-        compacted, compaction_stats = compact_actor_messages(messages)
+        patch = inspect_workspace_patch(runtime.workspace)
+        guidance = None
+        if guard and patch.get("production_files_changed"):
+            guard = None
+        if guard:
+            guidance = guard.observe(calls, tokens_used, token_budget)
+        compacted, compaction_stats = compact_actor_messages(
+            messages, token_limit=6000 if guard and guard.reserved else ACTOR_CONTEXT_TOKEN_LIMIT
+        )
         if compaction_stats is not None:
             messages = compacted
             writer({"type": "actor_context_compacted", "node": "actor",
                     **compaction_stats})
+        if guidance:
+            reason, note = guidance
+            messages.append(HumanMessage(content=f"{note} Remaining tokens: {token_budget - tokens_used}."))
+            writer({"type": "actor_exploration_warning", "node": "actor",
+                    "reason": reason, "tokens_used": tokens_used, "token_budget": token_budget})
         writer({"type": "actor_turn_end", "node": "actor", "turn": turn_count,
                 "tool_calls": len(calls),
                 "stop_reason": _response_stop_reason(response) or "tool_use",
@@ -411,7 +431,7 @@ def actor_node(state: TacoGraphState) -> dict[str, Any]:
         # changed which tests fail, advanced the task even without an edit tool.
         if progress.observe_turn(
             changed_files=frozenset(
-                inspect_workspace_patch(runtime.workspace).get("changed_files") or ()
+                patch.get("changed_files") or ()
             ),
             failures=_failure_signatures(actor_verification_results[turn_results_start:]),
         ):

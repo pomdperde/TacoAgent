@@ -16,10 +16,10 @@ from typing import Any
 
 from langchain_core.messages import AIMessage, ToolMessage
 
-from tacoagent.core.codec import serialize_for_log
+from tacoagent.core.codec import encode_value
 
-ACTOR_CONTEXT_TOKEN_LIMIT = 60_000
-ACTOR_KEEP_RECENT_MESSAGES = 12
+ACTOR_CONTEXT_TOKEN_LIMIT = 12_000
+ACTOR_KEEP_RECENT_MESSAGES = 6
 _HEAD_MESSAGES = 3  # system prompt + task + loop policy
 
 _EDIT_TOOLS = {"file_edit", "file_create", "file_delete"}
@@ -29,7 +29,7 @@ def estimate_context_tokens(messages: list[Any]) -> int:
     """Estimate prompt tokens, including tool-call arguments."""
     total = 0
     for message in messages:
-        payload = serialize_for_log(message)
+        payload = encode_value(message, limit=None)
         serialized = json.dumps(payload, ensure_ascii=False, default=str)
         total += max(1, (len(serialized) + 3) // 4)
     return total
@@ -63,6 +63,14 @@ def _summary_message(
         f"({before_tokens} -> {after_tokens} estimated tokens).",
         f"Earlier tool activity: {activity}.",
     ]
+    reads = dict.fromkeys(
+        call["args"]["file_path"] for message in omitted
+        for call in getattr(message, "tool_calls", []) or []
+        if call.get("name") == "file_read"
+        and isinstance((call.get("args") or {}).get("file_path"), str)
+    )
+    if reads:
+        lines.append("Earlier read requests: " + ", ".join(list(reads)[-8:])[:500])
     if touched:
         lines.append("Files already touched: " + ", ".join(touched[:8]) + ".")
     lines.append(
@@ -85,14 +93,23 @@ def compact_actor_messages(
     compaction happened. The cut point never leaves an orphan ``ToolMessage``
     at the start of the retained tail, so assistant tool-call pairs stay valid.
     """
-    if len(messages) <= _HEAD_MESSAGES + keep_recent:
+    if len(messages) <= _HEAD_MESSAGES + 2:
         return messages, None
     before_tokens = estimate_context_tokens(messages)
     if before_tokens <= token_limit:
         return messages, None
     tail_start = max(_HEAD_MESSAGES, len(messages) - max(1, keep_recent))
-    while tail_start < len(messages) and isinstance(messages[tail_start], ToolMessage):
-        tail_start += 1
+    # Keep complete exchanges, including a final batch larger than keep_recent.
+    while tail_start > _HEAD_MESSAGES and isinstance(messages[tail_start], ToolMessage):
+        tail_start -= 1
+    while tail_start < len(messages):
+        next_turn = next((i for i in range(tail_start + 1, len(messages))
+                          if isinstance(messages[i], AIMessage)), None)
+        if next_turn is None or estimate_context_tokens(
+            messages[:_HEAD_MESSAGES] + messages[tail_start:]
+        ) <= token_limit:
+            break
+        tail_start = next_turn
     if tail_start <= _HEAD_MESSAGES or tail_start >= len(messages):
         return messages, None
     head = messages[:_HEAD_MESSAGES]
@@ -103,6 +120,8 @@ def compact_actor_messages(
     )
     compacted = head + [AIMessage(content=placeholder)] + retained
     after_tokens = estimate_context_tokens(compacted)
+    if after_tokens >= before_tokens:
+        return messages, None
     # Rebuild once so the placeholder reports the real post-compaction size.
     compacted[3] = AIMessage(content=_summary_message(
         omitted, before_tokens=before_tokens, after_tokens=after_tokens

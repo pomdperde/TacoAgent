@@ -10,6 +10,7 @@ from tacoagent.tools import (
     FileCreateTool,
     FileEditTool,
     FileReadTool,
+    GlobSearchTool,
     ListWorkspaceFilesTool,
     RegexSearchTool,
     ToolRegistry,
@@ -34,6 +35,7 @@ class TacoAgent:
         self.history: list[dict[str, str]] = []
         self.tools = tools or build_tool_registry(
             [
+                GlobSearchTool(self.sandbox),
                 ListWorkspaceFilesTool(self.sandbox),
                 FileReadTool(self.sandbox),
                 FileCreateTool(self.sandbox),

@@ -17,10 +17,11 @@ from .factory import build_structured_tools, create_tools
 from .registry import ToolRegistry, build_tool_registry
 from .regex_search import RegexSearchTool
 from .subagent import ExplorerTool, TestRunnerTool
-from .workspace import ListWorkspaceFilesTool
+from .workspace import GlobSearchTool, ListWorkspaceFilesTool
 from .web_search_tool import WebSearchTool
 
 __all__ = [
+    "GlobSearchTool",
     "ListWorkspaceFilesTool",
     "CodeOutlineTool",
     "FileCreateTool",

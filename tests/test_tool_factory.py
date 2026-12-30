@@ -19,6 +19,7 @@ class StructuredToolFactoryTests(unittest.TestCase):
                 {tool.name for tool in tools},
                 {
                     "list_workspace_files",
+                    "glob_search",
                     "file_read",
                     "code_outline",
                     "file_create",

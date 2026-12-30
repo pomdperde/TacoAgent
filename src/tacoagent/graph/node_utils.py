@@ -129,7 +129,7 @@ def _approval_scope(state: TacoGraphState, configured: str) -> ApprovalScope:
 
 
 def build_read_only_tools(state: TacoGraphState) -> list[StructuredTool]:
-    allowed = {"list_workspace_files", "file_read", "regex_search", "memory_get"}
+    allowed = {"glob_search", "list_workspace_files", "file_read", "regex_search", "memory_get"}
     return [tool for tool in build_tools(state) if tool.name in allowed]
 
 

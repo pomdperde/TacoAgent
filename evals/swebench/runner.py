@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import multiprocessing
 import os
 import queue
+import re
 import subprocess
 from collections.abc import Callable, Iterator
 from datetime import datetime, timezone
@@ -35,10 +37,57 @@ STREAMS: dict[str, EventStream] = {
 }
 
 
-def target_test_commands(instance: SWEInstance) -> list[str]:
-    """FAIL_TO_PASS 目标测试是官方验收口径，verifier 必须真实执行并通过。"""
+def _django_label(test: str, workspace: Path | None) -> str | None:
+    match = re.fullmatch(r"(test\w*) \(([A-Za-z_]\w*(?:\.\w+)+)\)", test)
+    if match:
+        label = f"{match[2]}.{match[1]}"
+    elif re.fullmatch(r"[A-Za-z_]\w*(?:\.\w+)+", test):
+        label = test
+    else:
+        # Some unittest descriptions contain only a docstring. Select an
+        # existing suite only if its name is explicitly mentioned.
+        if workspace:
+            words = set(re.findall(r"[a-z_]\w*", test.lower()))
+            for word in sorted(words, key=lambda w: (-len(w), w)):
+                for suite in (word, word + "s"):
+                    if (workspace / "tests" / suite / "__init__.py").is_file():
+                        return suite
+        return None
+    if workspace is None:
+        return label
+    # New regression cases often exist only after the official test patch.
+    # Fall back to the closest existing module for local regression coverage.
+    parts = label.split(".")
+    for n in range(len(parts), 0, -1):
+        path = workspace.joinpath("tests", *parts[:n])
+        source = path.with_suffix(".py")
+        if source.is_file():
+            if n == len(parts) - 2:
+                try:
+                    nodes = ast.parse(source.read_bytes()).body
+                except (SyntaxError, ValueError):
+                    nodes = []
+                for cls in nodes:
+                    if isinstance(cls, ast.ClassDef) and cls.name == parts[-2] and any(
+                        isinstance(method, (ast.FunctionDef, ast.AsyncFunctionDef))
+                        and method.name == parts[-1] for method in cls.body
+                    ):
+                        return label
+            return ".".join(parts[:n])
+        if (path / "__init__.py").is_file():
+            return ".".join(parts[:n])
+    return None
+
+
+def target_test_commands(instance: SWEInstance, workspace: Path | None = None) -> list[str]:
     if not instance.fail_to_pass:
         return []
+    if instance.repo == "django/django":
+        labels = dict.fromkeys(_django_label(test, workspace) for test in instance.fail_to_pass)
+        labels.pop(None, None)
+        if not labels:
+            return []
+        return ["python tests/runtests.py --settings=test_sqlite --parallel=1 " + " ".join(labels)]
     tests = " ".join(f"'{test}'" for test in instance.fail_to_pass)
     return [f"python -m pytest {tests} -q"]
 
@@ -61,11 +110,12 @@ Requirements:
 - Finish with a concise summary of changed files and tests run.
 """
     if instance.fail_to_pass:
-        task += (
-            "\nTarget tests (official acceptance criteria — run them and make them pass before finishing):\n"
-            + "\n".join(f"- {test}" for test in instance.fail_to_pass)
-            + "\n"
+        heading = (
+            "Official regression cases (some may only be present during grading):"
+            if instance.repo == "django/django"
+            else "Target tests (official acceptance criteria - run them and make them pass before finishing):"
         )
+        task += f"\n{heading}\n" + "\n".join(f"- {test}" for test in instance.fail_to_pass) + "\n"
     return task
 
 
@@ -182,14 +232,19 @@ def run_instance(
             kwargs["total_time_budget_seconds"] = total_time_budget_seconds
             kwargs["memory_profile_mode"] = memory_profile
             kwargs["verification_docker_image"] = instance.docker_image
-            kwargs["target_test_commands"] = target_test_commands(instance)
+            kwargs["target_test_commands"] = target_test_commands(instance, workspace)
         if workflow_mode == "multi-agent":
             kwargs["disable_web_search"] = True
         if workflow_mode == "react":
             kwargs["max_loops"] = max_attempts
         else:
             kwargs["max_attempts"] = max_attempts
-        for event in selected(build_task(instance), **kwargs):
+        task = build_task(instance)
+        if instance.repo == "django/django":
+            task += "\nUse Django tests/runtests.py. Hidden cases may be absent locally. "
+            task += "Existing suite checks are local regression evidence only.\n"
+            task += "\n".join(kwargs.get("target_test_commands", []))
+        for event in selected(task, **kwargs):
             event["elapsed_seconds_since_instance_start"] = round(
                 perf_counter() - started, 3
             )

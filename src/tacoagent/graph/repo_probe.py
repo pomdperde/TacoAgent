@@ -71,6 +71,8 @@ def _pytest_command(root: Path) -> str:
 
 def _detect_test_commands(root: Path) -> list[str]:
     """Prefer commands the repository itself declares, then framework defaults."""
+    if (root / "django/__init__.py").is_file() and (root / "tests/runtests.py").is_file():
+        return ["python tests/runtests.py --settings=test_sqlite --parallel=1"]
     commands: list[str] = []
     for name in KNOWN_CONFIG_FILES:
         path = root / name

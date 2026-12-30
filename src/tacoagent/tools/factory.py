@@ -19,7 +19,13 @@ from .memory_get import MemoryGetTool
 from .regex_search import RegexSearchTool
 from .registry import ToolRegistry, build_tool_registry
 from .subagent import ExplorerTool, TestRunnerTool
-from .workspace import ListWorkspaceFilesTool
+from .workspace import GlobSearchTool, ListWorkspaceFilesTool
+
+
+class GlobSearchInput(BaseModel):
+    pattern: str = Field(default="**/*", description="Path glob relative to path, e.g. **/*.py")
+    path: str = "."
+    limit: int = Field(default=50, ge=1, le=500)
 
 
 class ListFilesInput(BaseModel):
@@ -197,6 +203,7 @@ def _default_registry(
     return build_tool_registry(
         [
             ListWorkspaceFilesTool(sandbox),
+            GlobSearchTool(sandbox),
             FileReadTool(sandbox),
             CodeOutlineTool(sandbox),
             ExplorerTool(sandbox),
@@ -229,6 +236,11 @@ def build_structured_tools(
         approval_handler=approval_handler,
         approved_commands=approved_commands,
     )
+
+    def glob_search(pattern: str = "**/*", path: str = ".", limit: int = 50):
+        return tool_registry.invoke(
+            "glob_search", task_name=task_name, pattern=pattern, path=path, limit=limit
+        )
 
     def list_workspace_files(limit: int = 50):
         return tool_registry.invoke(
@@ -337,6 +349,7 @@ def build_structured_tools(
 
     specifications = [
         (file_delete, "file_delete", "Delete one workspace file with a durable undo record; directories are not supported.", FileDeleteInput),
+        (glob_search, "glob_search", "Find files by workspace-relative glob. ** matches recursive paths.", GlobSearchInput),
         (list_workspace_files, "list_workspace_files", "List workspace-relative file paths (up to limit). Use it to orient in an unfamiliar workspace before reading files.", ListFilesInput),
         (file_read, "file_read", "Read a UTF-8 text file inside the workspace, optionally by 1-based line range. Set with_line_numbers=true before line-mode edits; when content is cut, use next_start_line to continue.", FileReadInput),
         (code_outline, "code_outline", "Outline classes, functions, methods, signatures, line ranges and imports without reading the whole file. Python uses ast; JS/TS/Java/Go/Rust/C/C++/C#/Ruby/PHP use tree-sitter when installed. Use it first when you need the shape of a large source file.", CodeOutlineInput),
