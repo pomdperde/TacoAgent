@@ -15,7 +15,12 @@ from tacoagent.graph.actor_policy import (
     _tool_calls_are_truncated,
     _tool_policy_rejection,
 )
-from tacoagent.graph.node_utils import build_todo_update_tool, build_tools, stream_model
+from tacoagent.graph.node_utils import (
+    build_todo_update_tool,
+    build_tools,
+    invoke_tool,
+    stream_model,
+)
 from tacoagent.graph.patch_status import inspect_workspace_patch
 from tacoagent.graph.state import TacoGraphState, TodoItem
 from tacoagent.graph.tool_result_context import prompt_tool_result
@@ -159,14 +164,16 @@ def run_code_agent(
             else:
                 consecutive_policy_blocks = 0
                 tool = tools_by_name.get(name)
-                try:
-                    result = (
-                        {"ok": False, "error": f"Unknown tool: {name}"}
-                        if tool is None
-                        else tool.invoke(args)
-                    )
-                except Exception as exc:
-                    result = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+                if tool is None:
+                    result = {
+                        "ok": False,
+                        "error": f"Unknown tool: {name}",
+                        "available_tools": sorted(tools_by_name),
+                    }
+                else:
+                    # invoke_tool keeps tool failure context attached, so a
+                    # failed file_edit still carries its numbered recovery excerpt.
+                    result = invoke_tool(tool, args)
                 if name == todo_tool.name:
                     _persist_todos(state, todos)
                 if name in {"command_run", "test_runner"} and isinstance(result, dict):

@@ -12,7 +12,10 @@ class FileCreateTool:
 
     workspace: WorkspaceSandbox
     name: str = "file_create"
-    description: str = "Create a new text file inside the TacoAgent workspace."
+    description: str = (
+        "Create a new text file inside the TacoAgent workspace; existing files are never "
+        "overwritten, so use file_edit for them."
+    )
 
     def invoke(self, **kwargs) -> dict[str, object]:
         file_path = str(kwargs.get("file_path", "")).strip()
@@ -24,7 +27,11 @@ class FileCreateTool:
         # whose resolved destination is outside the workspace.
         path = self.workspace.resolve(file_path)
         if path.exists():
-            raise FileExistsError(f"File already exists: {file_path}")
+            raise FileExistsError(
+                f"File already exists: {file_path}. "
+                "Use file_read to inspect it or file_edit to change it; "
+                "file_create never overwrites."
+            )
 
         change_id = FileJournal(self.workspace).change(file_path, None, content.encode("utf-8"))
         return {

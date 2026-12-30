@@ -111,6 +111,9 @@ def stream_agent_events(
                 )
             except Exception as exc:
                 result = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+                recovery = getattr(exc, "recovery", None)
+                if isinstance(recovery, dict) and recovery:
+                    result["recovery"] = recovery
             duration_ms = round((perf_counter() - started) * 1000, 3)
             messages.append(
                 ToolMessage(

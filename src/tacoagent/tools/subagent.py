@@ -63,7 +63,10 @@ class ExplorerTool:
 
         root = self.workspace.resolve(search_path)
         if not root.exists():
-            raise FileNotFoundError(f"Search path does not exist: {search_path}")
+            raise FileNotFoundError(
+                f"Search path does not exist: {search_path}. "
+                "Use list_workspace_files to list real paths, or path='.' for the workspace."
+            )
 
         findings: list[dict[str, object]] = []
         counts: dict[str, int] = {}

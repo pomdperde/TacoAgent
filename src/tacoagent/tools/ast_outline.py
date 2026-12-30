@@ -33,7 +33,10 @@ class CodeOutlineTool:
 
         path = self.workspace.resolve(file_path)
         if not path.exists():
-            raise FileNotFoundError(f"File does not exist: {file_path}")
+            raise FileNotFoundError(
+                f"File does not exist: {file_path}. "
+                "Use list_workspace_files or regex_search to find the real path."
+            )
         if not path.is_file():
             raise IsADirectoryError(f"Path is not a file: {file_path}")
 

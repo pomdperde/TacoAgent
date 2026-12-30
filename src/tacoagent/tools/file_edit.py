@@ -86,7 +86,10 @@ class FileEditTool:
 
     workspace: WorkspaceSandbox
     name: str = "file_edit"
-    description: str = "Edit a workspace file by exact text, line range, anchors, or unified patch hunks."
+    description: str = (
+        "Edit one existing workspace file by exact text, line range, anchors, or unified "
+        "patch hunks; failures return a numbered excerpt and retry modes."
+    )
 
     def invoke(self, **kwargs) -> dict[str, object]:
         file_path = str(kwargs.get("file_path", "")).strip()
@@ -98,9 +101,15 @@ class FileEditTool:
             raise ValueError("mode must be exact, line, anchor, or patch")
         path = self.workspace.resolve(file_path)
         if not path.exists():
-            raise FileNotFoundError(f"File does not exist: {file_path}")
+            raise FileNotFoundError(
+                f"File does not exist: {file_path}. "
+                "Use file_create to create it, or list_workspace_files to find the real path."
+            )
         if not path.is_file():
-            raise IsADirectoryError(f"Path is not a file: {file_path}")
+            raise IsADirectoryError(
+                f"Path is not a file: {file_path}. "
+                "file_edit only edits files; create the target file first."
+            )
         journal = FileJournal(self.workspace)
         raw_bytes, read_version = version(journal.path(file_path))
         raw_content = raw_bytes.decode("utf-8")
@@ -111,7 +120,10 @@ class FileEditTool:
 
         if mode == "exact":
             if not old_text:
-                raise ValueError("old_text must not be empty in exact mode")
+                raise ValueError(
+                    "old_text must not be empty in exact mode; "
+                    "use mode=line, anchor, or patch for range edits"
+                )
             count = content.count(old_text)
             if count != 1:
                 detail = "not found" if count == 0 else f"found {count} times"

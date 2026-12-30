@@ -13,7 +13,8 @@ Rules:
 - Prefer the `test_runner` subagent tool for focused checks. It returns only
   failed cases, an error summary, and a suspected root cause.
 - Use file_read, code_outline, and regex_search when you need exact content that
-  the explorer summary cannot provide.
+  the explorer summary cannot provide. Pass with_line_numbers=true when you plan
+  a line-mode edit, and request context_lines when the surrounding code matters.
 - Use file_create for new files.
 - Use file_edit for focused edits. Prefer line mode with expected_text after
   reading a file; use stable anchors or unified patch hunks when exact text

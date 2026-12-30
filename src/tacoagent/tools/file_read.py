@@ -11,7 +11,10 @@ class FileReadTool:
 
     workspace: WorkspaceSandbox
     name: str = "file_read"
-    description: str = "Read a UTF-8 text file, optionally by 1-based line range."
+    description: str = (
+        "Read a UTF-8 text file, optionally by 1-based line range. Set with_line_numbers "
+        "to get numbered lines for line-mode edits; truncated reads report next_start_line."
+    )
 
     def invoke(self, **kwargs) -> dict[str, object]:
         file_path = str(kwargs.get("file_path", "")).strip()
@@ -36,14 +39,21 @@ class FileReadTool:
             raise ValueError("end_line must be greater than zero")
         if start_line is not None and end_line is not None and end_line < start_line:
             raise ValueError("end_line must not be smaller than start_line")
+        with_line_numbers = bool(kwargs.get("with_line_numbers", False))
 
         # resolve() rejects absolute paths, traversal, and symlinks whose final
         # target is outside the configured workspace.
         path = self.workspace.resolve(file_path)
         if not path.exists():
-            raise FileNotFoundError(f"File does not exist: {file_path}")
+            raise FileNotFoundError(
+                f"File does not exist: {file_path}. "
+                "Use list_workspace_files or regex_search to find the correct path."
+            )
         if not path.is_file():
-            raise IsADirectoryError(f"Path is not a file: {file_path}")
+            raise IsADirectoryError(
+                f"Path is not a file: {file_path}. "
+                "Use list_workspace_files to list files under this directory."
+            )
 
         text = path.read_text(encoding="utf-8")
         total_lines = len(text.splitlines())
@@ -53,7 +63,8 @@ class FileReadTool:
             begin = (start_line or 1) - 1
             if begin >= total_lines:
                 raise ValueError(
-                    f"start_line {begin + 1} exceeds file length {total_lines}"
+                    f"start_line {begin + 1} exceeds file length {total_lines}; "
+                    "the file has fewer lines, omit the range to read it all"
                 )
             finish = end_line if end_line is not None else total_lines
             text = "\n".join(text.splitlines()[begin:finish])
@@ -62,9 +73,25 @@ class FileReadTool:
             effective_start, effective_end = 1, total_lines
 
         truncated = len(text) > max_chars
+        next_start_line: int | None = None
         if truncated:
-            text = text[:max_chars]
-        return {
+            # Cut on a line boundary so next_start_line resumes without a
+            # half-written line leaking into the next read.
+            clipped = text[:max_chars]
+            if "\n" in clipped and not clipped.endswith("\n"):
+                clipped = clipped[: clipped.rfind("\n") + 1]
+            text = clipped
+            returned_lines = len(text.splitlines())
+            next_start_line = effective_start + max(returned_lines, 1)
+            effective_end = effective_start + max(returned_lines - 1, 0)
+
+        if with_line_numbers:
+            text = "\n".join(
+                f"{effective_start + offset}\t{line}"
+                for offset, line in enumerate(text.splitlines())
+            )
+
+        result: dict[str, object] = {
             "ok": True,
             "path": self.workspace.relative(path),
             "content": text,
@@ -74,3 +101,6 @@ class FileReadTool:
             "start_line": effective_start,
             "end_line": effective_end,
         }
+        if next_start_line is not None:
+            result["next_start_line"] = next_start_line
+        return result
